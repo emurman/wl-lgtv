@@ -19,12 +19,17 @@ use crate::dpms::{self, Message};
 use crate::ops;
 use crate::paths::StateDir;
 use crate::policy::{Action, Event, Failure, Policy, Screen, Time};
+use crate::system;
 
 /// The longest single wait while a deadline is pending. The channel's timeout runs on a clock
 /// that stops during suspend, so a wait begun before a suspend would end late; waking at least
 /// this often notices that the boot-time deadline has passed. With no deadline pending, the loop
 /// waits for the next event without any timeout.
 const MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// For asking systemd whether the system is shutting down, before turning the TV or its screen
+/// on or off. Only when acting, never while idle.
+const STOPPING_WAIT: Duration = Duration::from_secs(1);
 
 /// Runs until the screen listener ends, which is an error: systemd restarts the unit.
 pub fn run(dir: &StateDir, config: &Config) -> Result<()> {
@@ -112,6 +117,15 @@ fn action_word(action: Action) -> &'static str {
 
 /// Runs one operation and logs what happened (the journal, under the user unit).
 fn act(dir: &StateDir, config: &Config, action: Action) -> Event {
+    // During shutdown the screen may come back on as the session ends; turning the TV on then
+    // would undo the power-off (DESIGN.md §5). Turning it off is always fine.
+    if action != Action::PowerOff && system::stopping(STOPPING_WAIT).unwrap_or(false) {
+        eprintln!(
+            "wl-lgtv: {}: skipped, the system is shutting down",
+            action_word(action)
+        );
+        return Event::Failed(Failure::Fatal);
+    }
     let start = Instant::now();
     let result = match action {
         Action::TurnOn => ops::on(dir, config, start + ops::ON_BUDGET),

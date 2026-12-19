@@ -45,14 +45,14 @@ before upstream's TV-off step ran, so the name no longer resolved and the step g
 
 Boot and shutdown are handled by one system unit, `Type=oneshot` with `RemainAfterExit=yes`: TV on
 in `ExecStart`, TV off in `ExecStop`. It is ordered
-`After=network-online.target NetworkManager.service avahi-daemon.service`. systemd stops units in
+`After=network-online.target NetworkManager.service avahi-daemon.service dbus.service`. systemd stops units in
 reverse start order, so this one stops **before** NetworkManager and avahi go down.
 
 - **`ExecStart` must never fail.** systemd skips `ExecStop` for a unit whose start failed, so a TV
   that was unreachable at boot would then stay on after power-off. The start command logs its
   error and exits 0 (`ExecStart=-…` as a second guard). `TimeoutStartSec=60`, `TimeoutStopSec=15`.
-- **Only power-off turns the TV off.** `ExecStop` asks systemd (D-Bus, the `Job` property of
-  `poweroff.target` and `halt.target`) and turns the TV off only when one of them has a job. A
+- **Only power-off turns the TV off.** `ExecStop` asks systemd (`systemctl list-jobs` for
+  `poweroff.target` and `halt.target`, within 2 s) and turns the TV off only when one of them has a job. A
   reboot, kexec, soft-reboot, manual `systemctl stop` or package upgrade leaves the TV alone. If
   the query fails it turns the TV off anyway: a wrong off during a reboot is undone by the next
   boot.
@@ -122,13 +122,15 @@ up stale work. A queued `Resumed` is kept and applied after the action's result.
 | `ops` | I/O | `on`, `off`, `screen_off`, `status`, built from `tv` + `wol` + `addr`, holding the lock. `on` ports upstream's wake sequence: magic packet, poll up to 15 × 1 s and resend the packet after every failed poll, treat `Active`/`Screen Off`/`Screen Saver` as awake, wait out `processing`, then `turn_screen_on` with `-102` counted as success. `off` and `screen_off` ask the power state first: a TV in standby or announcing a shutdown in `processing` (aiowebostv's phrases) is left alone, since `turnOff` could wake it, and `screen_off` on a screen that is already off is success. `off` waits only 2 s for `turnOff`'s reply; a TV that goes away without one counts as off (bscpylgtv). `on` and `screen_off` refuse while systemd reports `SystemState=stopping`, so the session cannot undo the shutdown. |
 | `policy` | **pure** | Reconciler, no I/O and no clock reads. Holds the **desired** TV state (from screen events and the standby deadline) and the **last confirmed** one (from action results). Events: `Screen(On/Off)` (repeats ignored, so they do not restart the standby timer), `Resumed` (forgets the confirmed state), `Done(state)`, `Failed(Retry/Fatal)`. `decide(now)` returns the next action, if any, and when to ask again; time is passed in as a `CLOCK_BOOTTIME` reading. One action at a time. A TV in standby counts as having its screen off, so it is never woken just to blank it. A failed action is retried with backoff (5 s, 15 s, 60 s, then every 5 min) for as long as desired and confirmed differ; a new desired state is tried at once. Not paired, a changed certificate or a TLS failure is fatal: no retries until the desired state changes or a resume, which picks up a `pair` done meanwhile. |
 | `dpms` | I/O | KWin `org_kde_kwin_dpms` listener on its own thread; sends `Screen(..)` into the channel. On if any output is on; zero outputs means no information, so the desired state is left unchanged. Losing the Wayland connection ends the thread, which ends the process with an error (systemd restarts it). |
-| `sleep` | I/O | Listens for logind `PrepareForSleep(false)` and sends `Resumed`, which re-asserts the desired state after a manual suspend. |
+| `sleep` | I/O | **Not built**: suspend is out of scope for now. It would listen for logind `PrepareForSleep(false)` and send `Resumed`, which the policy already handles. |
 | `session` | glue | The main loop described above; logs to stderr (the journal). |
 | `cli` | glue | Argument parsing, exit codes (0 ok, 1 error, 2 unreachable, 3 not paired, as upstream). |
 
 Dependencies: `tungstenite` + `rustls` (blocking TLS websocket), `wayland-client` +
-`wayland-protocols-plasma`, `zbus` with its blocking API (systemd and logind), `serde` + `toml`,
+`wayland-protocols-plasma`, `rustix` (the boot-time clock), `serde` + `toml`,
 `sha2`, `clap`, `anyhow` (error context in the binary; typed errors where callers branch on them).
+systemd is asked through the `systemctl` command rather than a D-Bus library, which keeps the
+binary small.
 
 ### Data flow
 
@@ -172,6 +174,6 @@ logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ 
 - `tv`: tests against a local fake webOS server (port of upstream's `tests/virtual-webos-tv`) for
   register, request/response, close 1008, key mismatch.
 - Manual hardware checks, listed in each piece's spec. Already known to be needed: the C5's TLS
-  parameters work with rustls (`openssl s_client` first); whether the C5 drops HDMI hotplug in
-  standby, which would make KWin remove the output (fallback if so: `ext-idle-notify`'s `resumed`
-  event as the wake trigger); real power-off, reboot and boot.
+  parameters work with rustls (`openssl s_client` first); real power-off, reboot and boot.
+  Checked: the C5 does **not** drop HDMI hotplug in standby, so KWin keeps the output and the
+  session wakes the TV from standby (piece 6 test, 2026-12-19).

@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::exit::Exit;
 use crate::ops;
 use crate::paths::{self, StateDir};
+use crate::power;
 use crate::session;
 use crate::tv::TvError;
 
@@ -102,7 +103,12 @@ fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Re
             ops::screen_off(dir, config, within(ops::SCREEN_OFF_BUDGET))?.to_string()
         }
         Command::Session => return session::run(dir, config),
-        other => anyhow::bail!("`{}` is not implemented yet", name(other)),
+        Command::Power {
+            action: PowerAction::Start,
+        } => power::start(dir, config)?,
+        Command::Power {
+            action: PowerAction::Stop,
+        } => power::stop(dir, config)?,
     };
     println!("{output}");
     Ok(())
@@ -110,23 +116,6 @@ fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Re
 
 fn within(budget: Duration) -> Instant {
     Instant::now() + budget
-}
-
-fn name(command: &Command) -> &'static str {
-    match command {
-        Command::Pair => "pair",
-        Command::Status => "status",
-        Command::On => "on",
-        Command::Off => "off",
-        Command::ScreenOff => "screen-off",
-        Command::Session => "session",
-        Command::Power {
-            action: PowerAction::Start,
-        } => "power start",
-        Command::Power {
-            action: PowerAction::Stop,
-        } => "power stop",
-    }
 }
 
 /// The exit code for a failed command: 2 unreachable, 3 not paired, 1 anything else, as upstream.
