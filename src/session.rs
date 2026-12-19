@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::dpms::{self, Message};
 use crate::ops;
 use crate::paths::StateDir;
-use crate::policy::{Action, Event, Failure, Policy, Time};
+use crate::policy::{Action, Event, Failure, Policy, Screen, Time};
 
 /// The longest single wait while a deadline is pending. The channel's timeout runs on a clock
 /// that stops during suspend, so a wait begun before a suspend would end late; waking at least
@@ -65,26 +65,48 @@ fn run_loop(
                 }
             }
             if let Some(screen) = latest {
+                eprintln!("wl-lgtv: screen {}", screen_word(screen));
                 policy.handle(now(), Event::Screen(screen));
             }
             continue;
         }
         let message = match decision.wake_at {
             None => rx.recv().ok(),
-            Some(at) => {
-                let wait = at.0.saturating_sub(now().0).min(MAX_WAIT);
-                match rx.recv_timeout(wait) {
-                    Ok(message) => Some(message),
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => None,
-                }
-            }
+            Some(at) => match rx.recv_timeout(wait_for(at, now())) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
         };
         match message {
-            Some(Message::Screen(screen)) => policy.handle(now(), Event::Screen(screen)),
+            Some(Message::Screen(screen)) => {
+                eprintln!("wl-lgtv: screen {}", screen_word(screen));
+                policy.handle(now(), Event::Screen(screen));
+            }
             Some(Message::Lost(why)) => bail!(why),
             None => bail!("the screen listener stopped"),
         }
+    }
+}
+
+/// How long to wait for the next event when the policy wants to be asked again at `at`.
+fn wait_for(at: Time, now: Time) -> Duration {
+    at.0.saturating_sub(now.0).min(MAX_WAIT)
+}
+
+fn screen_word(screen: Screen) -> &'static str {
+    match screen {
+        Screen::On => "on",
+        Screen::Off => "off",
+    }
+}
+
+/// The command-line word for an action, so the journal reads like the CLI.
+fn action_word(action: Action) -> &'static str {
+    match action {
+        Action::TurnOn => "on",
+        Action::ScreenOff => "screen-off",
+        Action::PowerOff => "off",
     }
 }
 
@@ -99,7 +121,7 @@ fn act(dir: &StateDir, config: &Config, action: Action) -> Event {
     let took = start.elapsed().as_secs_f32();
     match result {
         Ok(outcome) => {
-            eprintln!("wl-lgtv: {action:?}: {outcome} ({took:.1} s)");
+            eprintln!("wl-lgtv: {}: {outcome} ({took:.1} s)", action_word(action));
             Event::Done(outcome.state)
         }
         Err(err) => {
@@ -108,7 +130,10 @@ fn act(dir: &StateDir, config: &Config, action: Action) -> Event {
                 Failure::Retry => "will retry",
                 Failure::Fatal => "not retrying until the screen changes",
             };
-            eprintln!("wl-lgtv: {action:?} failed: {err:#} ({took:.1} s; {next})");
+            eprintln!(
+                "wl-lgtv: {} failed: {err:#} ({took:.1} s; {next})",
+                action_word(action)
+            );
             Event::Failed(failure)
         }
     }
@@ -120,7 +145,8 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::mpsc::Sender;
 
-    use crate::policy::{Screen, TvState};
+    use crate::policy::TvState;
+    use std::cell::Cell;
 
     fn reached(action: Action) -> TvState {
         match action {
@@ -136,6 +162,16 @@ mod tests {
         before: Vec<Message>,
         during: impl Fn(usize, &Sender<Message>),
     ) -> (Result<()>, Vec<Action>) {
+        drive_with(before, || Time(Duration::from_secs(1)), during)
+    }
+
+    /// As [`drive`], with a clock. Stops after ten actions, so a broken loop fails instead of
+    /// hanging.
+    fn drive_with(
+        before: Vec<Message>,
+        now: impl Fn() -> Time,
+        during: impl Fn(usize, &Sender<Message>),
+    ) -> (Result<()>, Vec<Action>) {
         let (tx, rx) = channel();
         for message in before {
             tx.send(message).unwrap();
@@ -144,10 +180,14 @@ mod tests {
         let result = run_loop(
             &rx,
             Policy::new(Some(Duration::from_secs(600))),
-            || Time(Duration::from_secs(1)),
+            now,
             |action| {
                 actions.borrow_mut().push(action);
-                during(actions.borrow().len(), &tx);
+                let n = actions.borrow().len();
+                during(n, &tx);
+                if n >= 10 {
+                    tx.send(Message::Lost("safety stop".into())).unwrap();
+                }
                 Event::Done(reached(action))
             },
         );
@@ -180,6 +220,45 @@ mod tests {
             }
         });
         assert_eq!(actions, [Action::TurnOn, Action::ScreenOff]);
+    }
+
+    #[test]
+    fn the_standby_deadline_powers_the_tv_off() {
+        // Every clock reading is 400 s after the last: the screen goes off at 800 s, the
+        // screen-off runs at 1200 s, and by the next reading (2000 s) the 600 s have passed.
+        let clock = Cell::new(Time(Duration::ZERO));
+        let tick = || {
+            clock.set(clock.get() + Duration::from_secs(400));
+            clock.get()
+        };
+        let (result, actions) = drive_with(vec![Message::Screen(Screen::Off)], tick, |n, tx| {
+            if n == 2 {
+                tx.send(Message::Lost("gone".into())).unwrap();
+            }
+        });
+        assert_eq!(result.unwrap_err().to_string(), "gone");
+        assert_eq!(actions, [Action::ScreenOff, Action::PowerOff]);
+    }
+
+    #[test]
+    fn waits_are_capped_and_never_negative() {
+        let t = |secs| Time(Duration::from_secs(secs));
+        assert_eq!(wait_for(t(110), t(100)), Duration::from_secs(10));
+        assert_eq!(wait_for(t(700), t(100)), MAX_WAIT);
+        assert_eq!(wait_for(t(100), t(110)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_closed_channel_ends_the_session() {
+        let (tx, rx) = channel();
+        drop(tx);
+        let result = run_loop(
+            &rx,
+            Policy::new(None),
+            || Time(Duration::ZERO),
+            |_| unreachable!(),
+        );
+        assert!(result.is_err());
     }
 
     #[test]

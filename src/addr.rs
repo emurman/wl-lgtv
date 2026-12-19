@@ -108,22 +108,26 @@ fn within<T: Send + 'static>(
     wait: Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<Option<T>> {
-    if RUNNING.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    /// One running lookup; released when dropped, also by a panic or a thread that never started.
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let previous = RUNNING.fetch_add(1, Ordering::SeqCst);
+    let slot = Slot;
+    if previous >= MAX_RUNNING {
         return Err(std::io::Error::other("earlier lookups are still running"));
     }
     let (tx, rx) = mpsc::channel();
-    let spawned = thread::Builder::new()
+    thread::Builder::new()
         .name("resolve".into())
         .spawn(move || {
+            let _slot = slot;
             // The receiver is gone if we stopped waiting; nothing to do then.
             let _ = tx.send(f());
-            RUNNING.fetch_sub(1, Ordering::SeqCst);
-        });
-    if let Err(err) = spawned {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-        return Err(err);
-    }
+        })?;
     Ok(rx.recv_timeout(wait).ok())
 }
 

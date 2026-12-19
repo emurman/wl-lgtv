@@ -57,8 +57,8 @@ pub fn spawn(tx: Sender<Message>) -> Result<()> {
     )?;
     let mut listener = Listener {
         manager,
-        outputs: HashMap::new(),
-        last: None,
+        objects: HashMap::new(),
+        tracker: Tracker::default(),
         tx,
     };
     for global in globals.contents().clone_list() {
@@ -89,20 +89,86 @@ fn listen(queue: &mut EventQueue<Listener>, listener: &mut Listener) {
         .send(Message::Lost(format!("Wayland connection lost: {err}")));
 }
 
-struct Output {
-    output: wl_output::WlOutput,
-    dpms: OrgKdeKwinDpms,
+/// Each output's power state, kept apart from the Wayland objects so it can be tested.
+#[derive(Debug, Default)]
+struct Tracker {
+    /// By the output's global name.
+    outputs: HashMap<u32, Seen>,
+    /// The screen state last sent.
+    last: Option<Screen>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    /// An output without DPMS reports On forever (`dpms.xml`), so it must not count.
+    supported: bool,
     /// The mode reported since the last `done`.
     pending: Option<u32>,
-    /// The mode as of the last `done`.
+    /// The mode as of the last `done`; `None` until the first.
     mode: Option<u32>,
+}
+
+impl Tracker {
+    fn added(&mut self, name: u32) {
+        self.outputs.insert(
+            name,
+            Seen {
+                supported: true,
+                ..Seen::default()
+            },
+        );
+    }
+
+    fn supported(&mut self, name: u32, supported: bool) {
+        if let Some(seen) = self.outputs.get_mut(&name) {
+            seen.supported = supported;
+        }
+    }
+
+    fn mode(&mut self, name: u32, mode: u32) {
+        if let Some(seen) = self.outputs.get_mut(&name) {
+            seen.pending = Some(mode);
+        }
+    }
+
+    /// The output's state is complete; returns the screen state if it changed.
+    fn done(&mut self, name: u32) -> Option<Screen> {
+        let seen = self.outputs.get_mut(&name)?;
+        if seen.pending.is_some() {
+            seen.mode = seen.pending.take();
+        }
+        self.change()
+    }
+
+    fn removed(&mut self, name: u32) -> Option<Screen> {
+        self.outputs.remove(&name)?;
+        self.change()
+    }
+
+    /// The screen state if it differs from the last one sent. Nothing until every output has
+    /// reported once, so a second output's first report cannot flip the TV straight back.
+    fn change(&mut self) -> Option<Screen> {
+        if self.outputs.values().any(|seen| seen.mode.is_none()) {
+            return None;
+        }
+        let modes = self
+            .outputs
+            .values()
+            .filter(|seen| seen.supported)
+            .filter_map(|seen| seen.mode);
+        let screen = screen_of(modes)?;
+        (self.last != Some(screen)).then(|| {
+            self.last = Some(screen);
+            screen
+        })
+    }
 }
 
 struct Listener {
     manager: OrgKdeKwinDpmsManager,
-    /// By the output's global name.
-    outputs: HashMap<u32, Output>,
-    last: Option<Screen>,
+    /// The Wayland objects for each output, by its global name.
+    objects: HashMap<u32, (wl_output::WlOutput, OrgKdeKwinDpms)>,
+    tracker: Tracker,
     tx: Sender<Message>,
 }
 
@@ -116,35 +182,31 @@ impl Listener {
     ) {
         let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, ());
         let dpms = self.manager.get(&output, qh, name);
-        self.outputs.insert(
-            name,
-            Output {
-                output,
-                dpms,
-                pending: None,
-                mode: None,
-            },
-        );
+        self.objects.insert(name, (output, dpms));
+        self.tracker.added(name);
+        eprintln!("wl-lgtv: output {name} added");
     }
 
     fn remove_output(&mut self, name: u32) {
-        if let Some(gone) = self.outputs.remove(&name) {
-            gone.dpms.release();
-            if gone.output.version() >= 3 {
-                gone.output.release();
-            }
-            self.report();
-        }
-    }
-
-    /// Sends the screen state if it changed. Repeats are dropped here already; the policy ignores
-    /// them too.
-    fn report(&mut self) {
-        let Some(screen) = screen_of(self.outputs.values().filter_map(|o| o.mode)) else {
+        let Some((output, dpms)) = self.objects.remove(&name) else {
             return;
         };
-        if self.last != Some(screen) {
-            self.last = Some(screen);
+        dpms.release();
+        if output.version() >= 3 {
+            output.release();
+        }
+        eprintln!("wl-lgtv: output {name} removed");
+        let change = self.tracker.removed(name);
+        if self.objects.is_empty() {
+            eprintln!(
+                "wl-lgtv: warning: no outputs left; cannot follow the screen until one returns"
+            );
+        }
+        self.send(change);
+    }
+
+    fn send(&self, change: Option<Screen>) {
+        if let Some(screen) = change {
             let _ = self.tx.send(Message::Screen(screen));
         }
     }
@@ -182,16 +244,18 @@ impl Dispatch<OrgKdeKwinDpms, u32> for Listener {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(output) = state.outputs.get_mut(name) else {
-            return;
-        };
         match event {
-            org_kde_kwin_dpms::Event::Mode { mode } => output.pending = Some(mode),
-            org_kde_kwin_dpms::Event::Done => {
-                if output.pending.is_some() {
-                    output.mode = output.pending.take();
+            org_kde_kwin_dpms::Event::Supported { supported } => {
+                let supported = supported != 0;
+                if !supported {
+                    eprintln!("wl-lgtv: output {name} has no DPMS; it is ignored");
                 }
-                state.report();
+                state.tracker.supported(*name, supported);
+            }
+            org_kde_kwin_dpms::Event::Mode { mode } => state.tracker.mode(*name, mode),
+            org_kde_kwin_dpms::Event::Done => {
+                let change = state.tracker.done(*name);
+                state.send(change);
             }
             _ => {}
         }
@@ -225,6 +289,63 @@ impl Dispatch<OrgKdeKwinDpmsManager, ()> for Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ON: u32 = 0;
+    const OFF: u32 = 3;
+
+    fn report(tracker: &mut Tracker, name: u32, mode: u32) -> Option<Screen> {
+        tracker.mode(name, mode);
+        tracker.done(name)
+    }
+
+    #[test]
+    fn repeats_are_dropped() {
+        let mut tracker = Tracker::default();
+        tracker.added(1);
+        assert_eq!(report(&mut tracker, 1, ON), Some(Screen::On));
+        assert_eq!(report(&mut tracker, 1, OFF), Some(Screen::Off));
+        // KWin sends Off twice for one blank.
+        assert_eq!(report(&mut tracker, 1, OFF), None);
+        // A `done` without a new mode keeps the old one.
+        assert_eq!(tracker.done(1), None);
+        assert_eq!(report(&mut tracker, 1, ON), Some(Screen::On));
+    }
+
+    #[test]
+    fn waits_until_every_output_has_reported() {
+        let mut tracker = Tracker::default();
+        tracker.added(1);
+        tracker.added(2);
+        assert_eq!(report(&mut tracker, 1, OFF), None);
+        assert_eq!(report(&mut tracker, 2, ON), Some(Screen::On));
+        assert_eq!(report(&mut tracker, 2, OFF), Some(Screen::Off));
+    }
+
+    #[test]
+    fn outputs_without_dpms_do_not_count() {
+        let mut tracker = Tracker::default();
+        tracker.added(1);
+        tracker.added(2);
+        tracker.supported(2, false);
+        assert_eq!(report(&mut tracker, 2, ON), None);
+        assert_eq!(report(&mut tracker, 1, OFF), Some(Screen::Off));
+    }
+
+    #[test]
+    fn an_output_that_leaves_and_returns() {
+        let mut tracker = Tracker::default();
+        tracker.added(1);
+        assert_eq!(report(&mut tracker, 1, OFF), Some(Screen::Off));
+        // The TV's HDMI drops in standby: no outputs is no information, nothing is sent.
+        assert_eq!(tracker.removed(1), None);
+        // It comes back on: that is news. Back in the same state: it is not.
+        tracker.added(7);
+        assert_eq!(report(&mut tracker, 7, ON), Some(Screen::On));
+        assert_eq!(tracker.removed(7), None);
+        tracker.added(8);
+        assert_eq!(report(&mut tracker, 8, ON), None);
+        assert_eq!(tracker.removed(99), None);
+    }
 
     #[test]
     fn any_output_on_means_on() {
