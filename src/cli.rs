@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
@@ -89,12 +90,19 @@ fn execute(cli: &Cli) -> Exit {
 
 fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Result<()> {
     let output = match command {
-        Command::Pair => ops::pair(dir, config)?,
-        Command::Status => ops::status(dir, config)?,
+        Command::Pair => ops::pair(dir, config, within(ops::PAIR_BUDGET))?,
+        Command::Status => ops::status(dir, config, within(ops::STATUS_BUDGET))?,
+        Command::On => ops::on(dir, config, within(ops::ON_BUDGET))?,
+        Command::Off => ops::off(dir, config, within(ops::OFF_BUDGET))?,
+        Command::ScreenOff => ops::screen_off(dir, config, within(ops::SCREEN_OFF_BUDGET))?,
         other => anyhow::bail!("`{}` is not implemented yet", name(other)),
     };
     println!("{output}");
     Ok(())
+}
+
+fn within(budget: Duration) -> Instant {
+    Instant::now() + budget
 }
 
 fn name(command: &Command) -> &'static str {

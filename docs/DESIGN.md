@@ -119,7 +119,7 @@ up stale work.
 | `addr` | pure-ish | Resolve the configured host. Returns the IP; the caller stores it. `cached()` never does a lookup (shutdown path, rule 2). |
 | `wol` | I/O | Magic packet to `255.255.255.255:9` and unicast to the last good IP. |
 | `tv` | I/O | webOS client: TLS websocket to `:3001` with explicit connect and read timeouts, unsigned registration manifest, request/response by id. Typed errors: `Asleep` (close 1008), `Unreachable`, `NotPaired`, `KeyChanged`, `Rejected`, `Protocol`. |
-| `ops` | I/O | `on`, `off`, `screen_off`, `status`, built from `tv` + `wol` + `addr`, holding the lock. `on` ports upstream's wake sequence: magic packet, poll up to 15 × 1 s and resend the packet after every failed poll, treat `Active`/`Screen Off`/`Screen Saver` as awake, wait out `processing`, then `turn_screen_on` with `-102` counted as success. `on` and `screen_off` refuse while systemd reports `SystemState=stopping`, so the session cannot undo the shutdown. |
+| `ops` | I/O | `on`, `off`, `screen_off`, `status`, built from `tv` + `wol` + `addr`, holding the lock. `on` ports upstream's wake sequence: magic packet, poll up to 15 × 1 s and resend the packet after every failed poll, treat `Active`/`Screen Off`/`Screen Saver` as awake, wait out `processing`, then `turn_screen_on` with `-102` counted as success. `off` and `screen_off` ask the power state first: a TV in standby or announcing a shutdown in `processing` (aiowebostv's phrases) is left alone, since `turnOff` could wake it, and `screen_off` on a screen that is already off is success. `off` waits only 2 s for `turnOff`'s reply; a TV that goes away without one counts as off (bscpylgtv). `on` and `screen_off` refuse while systemd reports `SystemState=stopping`, so the session cannot undo the shutdown. |
 | `policy` | **pure** | Reconciler, no I/O and no clock reads. Holds the **desired** TV state (from screen events and the standby deadline) and the **last confirmed** one (from action results). Inputs: `Screen(On/Off)`, `Deadline`, `Resumed`, `ActionDone`, `ActionFailed`. Output: the next action to run, if any, and the next deadline. A failed action is retried with backoff (5 s, 15 s, 60 s, then every 5 min) for as long as desired and confirmed differ. |
 | `dpms` | I/O | KWin `org_kde_kwin_dpms` listener on its own thread; sends `Screen(..)` into the channel. On if any output is on; zero outputs means no information, so the desired state is left unchanged. Losing the Wayland connection ends the thread, which ends the process with an error (systemd restarts it). |
 | `sleep` | I/O | Listens for logind `PrepareForSleep(false)` and sends `Resumed`, which re-asserts the desired state after a manual suspend. |
@@ -152,7 +152,10 @@ logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ 
   there is deliberately no "re-pin with the old key", since that would hand the key to whatever
   answered. Wake-on-LAN needs no TLS, so the TV still wakes even with a stale pin.
 - Every step has a deadline that unrelated traffic cannot extend (10 s per registration or request,
-  130 s for the pairing prompt), and the state lock is taken with a bounded wait.
+  130 s for the pairing prompt), and the whole operation has one too: the lock wait, the connect,
+  the handshakes and every request are capped by the time it has left. The CLI gives `on` 45 s,
+  `off`, `screen-off` and `status` 20 s each, and `pair` 3 min; `power stop` will pass a deadline
+  that fits `TimeoutStopSec`. Name resolution is not bounded yet; the address cache will fix that.
 - **What the pin does not do:** the C5's certificate (CN "LGE TV SSG", issued by "LGE SSG
   Intermediate CA", valid 2018–2034) is very likely the same on many LG TVs. The pin stops an
   arbitrary device on the network from posing as the TV; it cannot stop someone who extracted
