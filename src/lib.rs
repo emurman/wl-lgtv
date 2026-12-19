@@ -13,6 +13,7 @@ pub mod config;
 pub mod exit;
 pub mod ops;
 pub mod paths;
+pub mod policy;
 pub mod state;
 pub mod tv;
 pub mod wol;
