@@ -91,6 +91,9 @@ fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Re
     let output = match command {
         Command::Pair => ops::pair(dir, config)?,
         Command::Status => ops::status(dir, config)?,
+        Command::On => ops::on(dir, config)?,
+        Command::Off => ops::off(dir, config)?,
+        Command::ScreenOff => ops::screen_off(dir, config)?,
         other => anyhow::bail!("`{}` is not implemented yet", name(other)),
     };
     println!("{output}");
