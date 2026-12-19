@@ -116,7 +116,7 @@ up stale work.
 | Module | Kind | Responsibility |
 |---|---|---|
 | `config`, `state` | I/O | Load config; load and atomically save state (temp file, fsync, rename, under the lock). |
-| `addr` | pure-ish | Resolve the configured host. Returns the IP; the caller stores it. `cached()` never does a lookup (shutdown path, rule 2). |
+| `addr` | pure-ish | Find the TV's address: a configured IP as is; a name resolved with a 3 s limit (the resolver runs on its own thread, abandoned if late), falling back to the last address that answered. `Lookup::CachedOnly` never resolves (shutdown path, rule 2). Returns the IP; `ops` stores it after any reply from the pinned TV, a 1008 refusal included. `on` sends its first packet before any lookup. |
 | `wol` | I/O | Magic packet to `255.255.255.255:9` and unicast to the last good IP. |
 | `tv` | I/O | webOS client: TLS websocket to `:3001` with explicit connect and read timeouts, unsigned registration manifest, request/response by id. Typed errors: `Asleep` (close 1008), `Unreachable`, `NotPaired`, `KeyChanged`, `Rejected`, `Protocol`. |
 | `ops` | I/O | `on`, `off`, `screen_off`, `status`, built from `tv` + `wol` + `addr`, holding the lock. `on` ports upstream's wake sequence: magic packet, poll up to 15 × 1 s and resend the packet after every failed poll, treat `Active`/`Screen Off`/`Screen Saver` as awake, wait out `processing`, then `turn_screen_on` with `-102` counted as success. `off` and `screen_off` ask the power state first: a TV in standby or announcing a shutdown in `processing` (aiowebostv's phrases) is left alone, since `turnOff` could wake it, and `screen_off` on a screen that is already off is success. `off` waits only 2 s for `turnOff`'s reply; a TV that goes away without one counts as off (bscpylgtv). `on` and `screen_off` refuse while systemd reports `SystemState=stopping`, so the session cannot undo the shutdown. |
@@ -155,7 +155,7 @@ logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ 
   130 s for the pairing prompt), and the whole operation has one too: the lock wait, the connect,
   the handshakes and every request are capped by the time it has left. The CLI gives `on` 45 s,
   `off`, `screen-off` and `status` 20 s each, and `pair` 3 min; `power stop` will pass a deadline
-  that fits `TimeoutStopSec`. Name resolution is not bounded yet; the address cache will fix that.
+  that fits `TimeoutStopSec`. Name lookups get at most 3 s, or less if the deadline is closer.
 - **What the pin does not do:** the C5's certificate (CN "LGE TV SSG", issued by "LGE SSG
   Intermediate CA", valid 2018–2034) is very likely the same on many LG TVs. The pin stops an
   arbitrary device on the network from posing as the TV; it cannot stop someone who extracted

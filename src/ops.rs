@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::addr;
+use crate::addr::{self, Lookup};
 use crate::config::Config;
 use crate::paths::StateDir;
 use crate::state::{self, State};
@@ -64,7 +64,7 @@ pub fn pair(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String
         eprintln!("wl-lgtv: {err:#}; pairing replaces it");
         State::default()
     });
-    let ip = addr::resolve(&config.host)?;
+    let ip = addr::resolve(&config.host, lookup_wait(deadline))?;
     let mut conn = Connection::open(ip, Trust::FirstUse, deadline)?;
     eprintln!("Accept the prompt on the TV's screen (waiting up to two minutes)...");
     let key = conn.register(None, true)?;
@@ -85,14 +85,17 @@ pub fn pair(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String
 /// The TV's power state as `state=...`, like upstream's `status`. A TV in standby answers with
 /// "Try Again Later", which is reported as `state=Standby` rather than as an error.
 pub fn status(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> {
-    let mut tv = Tv::open(dir, config, deadline)?;
+    let mut tv = Tv::open(dir, config, deadline, Lookup::Resolve)?;
     let ip = tv.ip()?;
     match tv.call(ip, |conn| conn.request(GET_POWER_STATE, json!({}))) {
         Ok(reply) => {
             tv.remember(ip);
             Ok(describe_power_state(&reply))
         }
-        Err(TvError::Asleep) => Ok("state=Standby".into()),
+        Err(TvError::Asleep) => {
+            tv.remember(ip);
+            Ok("state=Standby".into())
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -101,8 +104,10 @@ pub fn status(dir: &StateDir, config: &Config, deadline: Instant) -> Result<Stri
 /// once a second, resending the packet after every poll that does not reach the TV or finds it in
 /// standby; once it is awake, turn the screen on (`-102`, "already on", counts as success).
 pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> {
-    let mut tv = Tv::open(dir, config, deadline)?;
-    let ip = Cell::new(tv.ip().ok());
+    let mut tv = Tv::open(dir, config, deadline, Lookup::Resolve)?;
+    // No lookup before the first packet: it can take seconds, and the broadcast needs no address.
+    let ip = Cell::new(tv.cached_ip());
+    let resolved = Cell::new(false);
     let wake_failed = Cell::new(false);
     let wake = || {
         if let Err(err) = wol::send(&config.mac, ip.get()) {
@@ -113,12 +118,13 @@ pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> 
         }
     };
     let poll = || {
-        // A name that did not resolve before the wake may resolve once the TV is up.
-        let target = match ip.get() {
-            Some(target) => target,
-            None => tv.ip()?,
-        };
-        ip.set(Some(target));
+        // Resolved once the packet is out. A name that does not resolve yet may once the TV is up.
+        if !resolved.get() {
+            let found = tv.ip()?;
+            ip.set(Some(found));
+            resolved.set(true);
+        }
+        let target = ip.get().expect("set when resolved");
         tv.call(target, poll_and_turn_on)
     };
     let woke = wake_until_on(deadline, Instant::now, std::thread::sleep, wake, poll)?;
@@ -133,32 +139,42 @@ pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> 
 
 /// Puts the TV into standby. A TV that already is, or is on its way there, counts as success and
 /// is left alone: `turnOff` could otherwise wake it (bscpylgtv checks first for that reason).
-pub fn off(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> {
-    command(dir, config, deadline, turn_off)
+/// At shutdown pass [`Lookup::CachedOnly`]: names are not resolved then (DESIGN.md §2).
+pub fn off(dir: &StateDir, config: &Config, deadline: Instant, lookup: Lookup) -> Result<String> {
+    command(dir, config, deadline, lookup, turn_off)
 }
 
 /// Turns the TV's screen off and leaves the TV on, so the picture comes straight back. A screen
 /// that is already off, or a TV in standby, counts as success.
 pub fn screen_off(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> {
-    command(dir, config, deadline, turn_screen_off)
+    command(dir, config, deadline, Lookup::Resolve, turn_screen_off)
 }
 
 fn command(
     dir: &StateDir,
     config: &Config,
     deadline: Instant,
+    lookup: Lookup,
     f: fn(&mut Connection) -> Result<String, TvError>,
 ) -> Result<String> {
-    let mut tv = Tv::open(dir, config, deadline)?;
+    let mut tv = Tv::open(dir, config, deadline, lookup)?;
     let ip = tv.ip()?;
     match tv.call(ip, f) {
         Ok(done) => {
             tv.remember(ip);
             Ok(done)
         }
-        Err(TvError::Asleep) => Ok(ALREADY_STANDBY.into()),
+        Err(TvError::Asleep) => {
+            tv.remember(ip);
+            Ok(ALREADY_STANDBY.into())
+        }
         Err(err) => Err(err.into()),
     }
+}
+
+/// How long a lookup may take: [`addr::LOOKUP_WAIT`], or less if the deadline is closer.
+fn lookup_wait(deadline: Instant) -> Duration {
+    addr::LOOKUP_WAIT.min(deadline.saturating_duration_since(Instant::now()))
 }
 
 const ALREADY_STANDBY: &str = "TV already in standby";
@@ -330,11 +346,17 @@ struct Tv<'a> {
     key: String,
     pin: CertPin,
     deadline: Instant,
+    lookup: Lookup,
     lock: state::Lock,
 }
 
 impl<'a> Tv<'a> {
-    fn open(dir: &'a StateDir, config: &'a Config, deadline: Instant) -> Result<Self> {
+    fn open(
+        dir: &'a StateDir,
+        config: &'a Config,
+        deadline: Instant,
+        lookup: Lookup,
+    ) -> Result<Self> {
         let lock = state::lock(dir, deadline.saturating_duration_since(Instant::now()))?;
         let state = State::load(dir)?;
         let (Some(key), Some(pin)) = (state.client_key.clone(), state.tv_cert_sha256) else {
@@ -347,13 +369,26 @@ impl<'a> Tv<'a> {
             key,
             pin,
             deadline,
+            lookup,
             lock,
         })
     }
 
-    /// The configured host, falling back to the last address that answered.
+    /// The TV's address: looked up (if allowed, within the time left), else the last that answered.
     fn ip(&self) -> Result<IpAddr, TvError> {
-        addr::resolve(&self.config.host).or_else(|err| self.state.last_ip.ok_or(err))
+        let wait = lookup_wait(self.deadline);
+        addr::find(&self.config.host, self.state.last_ip, self.lookup, wait)
+    }
+
+    /// The address without any lookup: a configured IP, or the last that answered.
+    fn cached_ip(&self) -> Option<IpAddr> {
+        addr::find(
+            &self.config.host,
+            self.state.last_ip,
+            Lookup::CachedOnly,
+            Duration::ZERO,
+        )
+        .ok()
     }
 
     /// One connection: open with the pinned certificate, register without a prompt, run `f`.
@@ -461,7 +496,7 @@ mod tests {
         for result in [
             status(&dir, &config, later()),
             on(&dir, &config, later()),
-            off(&dir, &config, later()),
+            off(&dir, &config, later(), Lookup::CachedOnly),
             screen_off(&dir, &config, later()),
         ] {
             let err = result.unwrap_err();
