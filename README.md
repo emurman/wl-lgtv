@@ -11,7 +11,7 @@ There is no idle timer to configure: wl-lgtv follows the desktop's own screen-of
 compositor announces each change as a Wayland event (`org_kde_kwin_dpms` on KDE Plasma), so the
 daemon sleeps until something actually happens. No polling loops.
 
-> **Status:** early. Tested on one setup: an LG C5 (webOS 26) on KDE Plasma 6.8, Fedora 45.
+> **Status:** tested on one setup: an LG C5 (webOS 26) on KDE Plasma 6.8, Fedora 45.
 
 Why it is built this way: [docs/DESIGN.md](docs/DESIGN.md).
 

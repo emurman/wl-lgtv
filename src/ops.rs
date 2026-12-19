@@ -611,7 +611,7 @@ mod tests {
             .unwrap();
         // `localhost` would resolve to 127.0.0.1, so getting the remembered address proves no
         // lookup happened.
-        let config = Config::parse("host = \"localhost\"\nmac = \"30:34:db:c5:b1:ce\"\n").unwrap();
+        let config = Config::parse("host = \"localhost\"\nmac = \"aa:bb:cc:dd:ee:ff\"\n").unwrap();
         let tv = Tv::open(&dir, &config, later(), Lookup::CachedOnly).unwrap();
         assert_eq!(tv.ip().unwrap(), remembered);
         drop(tv);
@@ -623,7 +623,7 @@ mod tests {
     fn commands_without_pairing_are_not_paired() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::new(tmp.path());
-        let config = Config::parse("host = \"192.0.2.1\"\nmac = \"30:34:db:c5:b1:ce\"\n").unwrap();
+        let config = Config::parse("host = \"192.0.2.1\"\nmac = \"aa:bb:cc:dd:ee:ff\"\n").unwrap();
         for result in [
             status(&dir, &config, later()).map(drop),
             on(&dir, &config, later()).map(drop),

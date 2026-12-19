@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn magic_packet_layout() {
-        let mac = MacAddr([0x30, 0x34, 0xdb, 0xc5, 0xb1, 0xce]);
+        let mac = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
         let packet = magic_packet(&mac);
         assert_eq!(packet[..6], [0xff; 6]);
         for repeat in packet[6..].as_chunks::<6>().0 {
@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn send_reaches_the_last_address() {
-        let mac = MacAddr([0x30, 0x34, 0xdb, 0xc5, 0xb1, 0xce]);
+        let mac = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
         let tv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         tv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();

@@ -184,7 +184,7 @@ impl<'de> Deserialize<'de> for MacAddr {
 mod tests {
     use super::*;
 
-    const MAC: [u8; 6] = [0x30, 0x34, 0xdb, 0xc5, 0xb1, 0xce];
+    const MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
 
     fn err(text: &str) -> String {
         format!("{:#}", Config::parse(text).unwrap_err())
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn minimal_config_gets_default_standby_delay() {
         let config =
-            Config::parse("host = \"LGwebOSTV.local\"\nmac = \"30:34:db:c5:b1:ce\"\n").unwrap();
+            Config::parse("host = \"LGwebOSTV.local\"\nmac = \"aa:bb:cc:dd:ee:ff\"\n").unwrap();
         assert_eq!(config.host, Host::Name("LGwebOSTV.local".into()));
         assert_eq!(config.mac, MacAddr(MAC));
         assert_eq!(config.standby_delay(), Some(Duration::from_secs(600)));
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn ip_host_dashed_mac_and_never_standby() {
         let config = Config::parse(
-            "host = \"10.0.0.2\"\nmac = \"30-34-DB-C5-B1-CE\"\nstandby_delay_secs = 0\n",
+            "host = \"10.0.0.2\"\nmac = \"AA-BB-CC-DD-EE-FF\"\nstandby_delay_secs = 0\n",
         )
         .unwrap();
         assert_eq!(config.host, Host::Ip("10.0.0.2".parse().unwrap()));
@@ -234,17 +234,17 @@ mod tests {
     fn mac_rejects_malformed_input() {
         for bad in [
             "",
-            "30:34:db:c5:b1",
-            "30:34:db:c5:b1:ce:00",
-            "30:34:db:c5:b1:cg",
+            "aa:bb:cc:dd:ee",
+            "aa:bb:cc:dd:ee:ff:00",
+            "aa:bb:cc:dd:ee:fg",
             "3:34:db:c5:b1:ce",
             "303:4:db:c5:b1:ce",
-            "30:34-db:c5:b1:ce",
+            "aa:bb-cc:dd:ee:ff",
             "+3:34:db:c5:b1:ce",
         ] {
             assert!(bad.parse::<MacAddr>().is_err(), "accepted {bad:?}");
         }
-        assert_eq!(MacAddr(MAC).to_string(), "30:34:db:c5:b1:ce");
+        assert_eq!(MacAddr(MAC).to_string(), "aa:bb:cc:dd:ee:ff");
     }
 
     #[test]
@@ -260,19 +260,19 @@ mod tests {
 
     #[test]
     fn errors_name_the_offending_field() {
-        assert!(err("mac = \"30:34:db:c5:b1:ce\"\n").contains("host"));
+        assert!(err("mac = \"aa:bb:cc:dd:ee:ff\"\n").contains("host"));
         assert!(err("host = \"tv\"\n").contains("mac"));
-        assert!(err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nhots = \"x\"\n").contains("hots"));
+        assert!(err("host = \"tv\"\nmac = \"aa:bb:cc:dd:ee:ff\"\nhots = \"x\"\n").contains("hots"));
         assert!(err("host = \"tv\"\nmac = 123\n").contains("mac"));
         assert!(
-            err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nstandby_delay_secs = -1\n")
+            err("host = \"tv\"\nmac = \"aa:bb:cc:dd:ee:ff\"\nstandby_delay_secs = -1\n")
                 .contains("standby_delay_secs")
         );
         assert!(
-            err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nstandby_delay_secs = \"600\"\n")
+            err("host = \"tv\"\nmac = \"aa:bb:cc:dd:ee:ff\"\nstandby_delay_secs = \"600\"\n")
                 .contains("standby_delay_secs")
         );
-        assert!(err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nstandby_delay_secs = 9223372036854775807\n")
+        assert!(err("host = \"tv\"\nmac = \"aa:bb:cc:dd:ee:ff\"\nstandby_delay_secs = 9223372036854775807\n")
             .contains("more than a day"));
     }
 

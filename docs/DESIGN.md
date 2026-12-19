@@ -178,7 +178,7 @@ logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ 
 - `addr`, `state`, `config`, `wol` packet layout: unit tests on temp dirs and byte arrays.
 - `tv`: tests against a local fake webOS server (port of upstream's `tests/virtual-webos-tv`) for
   register, request/response, close 1008, key mismatch.
-- Manual hardware checks, listed in each piece's spec. Already known to be needed: the C5's TLS
+- Manual hardware checks: the C5's TLS
   parameters work with rustls (`openssl s_client` first); real power-off, reboot and boot.
   Checked: the C5 does **not** drop HDMI hotplug in standby, so KWin keeps the output and the
-  session wakes the TV from standby (piece 6 test, 2026-12-19).
+  session wakes the TV from standby (tested 2026-12-19).
