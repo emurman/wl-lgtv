@@ -1,5 +1,5 @@
 # wl-lgtv: TV on at boot, TV off at power-off; a reboot leaves it on (docs/DESIGN.md §3).
-# Replace @USER@ with the desktop user that paired with the TV.
+# The install step fills in User= with the desktop user that paired with the TV.
 [Unit]
 Description=Turn the LG TV on at boot and off at power-off
 Documentation=https://github.com/emurman/wl-lgtv

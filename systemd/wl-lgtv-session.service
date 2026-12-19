@@ -1,0 +1,21 @@
+# wl-lgtv: follows the desktop's screen power state while you are logged in (docs/DESIGN.md §1).
+# Install in ~/.config/systemd/user/.
+[Unit]
+Description=Turn the LG TV's screen off and on with the desktop's
+Documentation=https://github.com/emurman/wl-lgtv
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+# A permanent error (a broken config, a desktop other than KDE) ends in "failed" after five
+# tries instead of restarting forever.
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/bin/wl-lgtv session
+# Losing the Wayland connection ends the session with an error; start it again.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
