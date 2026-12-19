@@ -109,7 +109,7 @@ Everything happens one step at a time, so there is no async runtime: plain threa
 and `std::sync::mpsc`. The session's main loop waits on its channel with `recv_timeout(next
 deadline)`, executes TV operations itself (blocking, up to ~20 s for a wake), and afterwards drains
 the channel keeping only the latest screen state, so on/off flapping during a wake does not queue
-up stale work.
+up stale work. A queued `Resumed` is kept and applied after the action's result.
 
 ### Modules
 
@@ -120,7 +120,7 @@ up stale work.
 | `wol` | I/O | Magic packet to `255.255.255.255:9`, and unicast to the TV's address when one is known. |
 | `tv` | I/O | webOS client: TLS websocket to `:3001` with explicit connect and read timeouts, unsigned registration manifest, request/response by id. Typed errors: `Asleep` (close 1008), `Unreachable`, `NotPaired`, `KeyChanged`, `Rejected`, `Protocol`. |
 | `ops` | I/O | `on`, `off`, `screen_off`, `status`, built from `tv` + `wol` + `addr`, holding the lock. `on` ports upstream's wake sequence: magic packet, poll up to 15 × 1 s and resend the packet after every failed poll, treat `Active`/`Screen Off`/`Screen Saver` as awake, wait out `processing`, then `turn_screen_on` with `-102` counted as success. `off` and `screen_off` ask the power state first: a TV in standby or announcing a shutdown in `processing` (aiowebostv's phrases) is left alone, since `turnOff` could wake it, and `screen_off` on a screen that is already off is success. `off` waits only 2 s for `turnOff`'s reply; a TV that goes away without one counts as off (bscpylgtv). `on` and `screen_off` refuse while systemd reports `SystemState=stopping`, so the session cannot undo the shutdown. |
-| `policy` | **pure** | Reconciler, no I/O and no clock reads. Holds the **desired** TV state (from screen events and the standby deadline) and the **last confirmed** one (from action results). Inputs: `Screen(On/Off)`, `Deadline`, `Resumed`, `ActionDone`, `ActionFailed`. Output: the next action to run, if any, and the next deadline. A failed action is retried with backoff (5 s, 15 s, 60 s, then every 5 min) for as long as desired and confirmed differ. |
+| `policy` | **pure** | Reconciler, no I/O and no clock reads. Holds the **desired** TV state (from screen events and the standby deadline) and the **last confirmed** one (from action results). Events: `Screen(On/Off)` (repeats ignored, so they do not restart the standby timer), `Resumed` (forgets the confirmed state), `Done(state)`, `Failed(Retry/Fatal)`. `decide(now)` returns the next action, if any, and when to ask again; time is passed in as a `CLOCK_BOOTTIME` reading. One action at a time. A TV in standby counts as having its screen off, so it is never woken just to blank it. A failed action is retried with backoff (5 s, 15 s, 60 s, then every 5 min) for as long as desired and confirmed differ; a new desired state is tried at once. Not paired, a changed certificate or a TLS failure is fatal: no retries until the desired state changes or a resume, which picks up a `pair` done meanwhile. |
 | `dpms` | I/O | KWin `org_kde_kwin_dpms` listener on its own thread; sends `Screen(..)` into the channel. On if any output is on; zero outputs means no information, so the desired state is left unchanged. Losing the Wayland connection ends the thread, which ends the process with an error (systemd restarts it). |
 | `sleep` | I/O | Listens for logind `PrepareForSleep(false)` and sends `Resumed`, which re-asserts the desired state after a manual suspend. |
 | `session` | glue | The main loop described above; logs to stderr (the journal). |
@@ -135,8 +135,8 @@ Dependencies: `tungstenite` + `rustls` (blocking TLS websocket), `wayland-client
 ```
 KWin ──dpms──▶ dpms thread ──┐
 logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ policy ──action──▶ ops (lock) ──▶ TV
-                  deadline ──┘                 ▲                                  │
-                                               └──────── ActionDone / Failed ─────┘
+           wake_at timeout ──┘                 ▲                                  │
+                                               └──────────── Done / Failed ───────┘
 ```
 
 ### Startup and edge cases
