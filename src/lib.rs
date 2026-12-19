@@ -10,10 +10,12 @@
 pub mod addr;
 pub mod cli;
 pub mod config;
+pub mod dpms;
 pub mod exit;
 pub mod ops;
 pub mod paths;
 pub mod policy;
+pub mod session;
 pub mod state;
 pub mod tv;
 pub mod wol;
