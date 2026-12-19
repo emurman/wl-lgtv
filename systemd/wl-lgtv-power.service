@@ -1,0 +1,26 @@
+# wl-lgtv: TV on at boot, TV off at power-off; a reboot leaves it on (docs/DESIGN.md §3).
+# Replace @USER@ with the desktop user that paired with the TV.
+[Unit]
+Description=Turn the LG TV on at boot and off at power-off
+Documentation=https://github.com/emurman/wl-lgtv
+Wants=network-online.target
+# Stopped in reverse order: this runs its ExecStop while the network, avahi and D-Bus are still up.
+After=network-online.target NetworkManager.service avahi-daemon.service dbus.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=@USER@
+StateDirectory=wl-lgtv
+StateDirectoryMode=0700
+ExecStart=-/usr/local/bin/wl-lgtv power start
+# ExecStopPost, not ExecStop: it also runs when the start failed or was still running, e.g. a
+# power-off during a slow boot-time wake. It asks systemd first, so only a power-off turns the TV
+# off.
+ExecStopPost=/usr/local/bin/wl-lgtv power stop
+NoNewPrivileges=yes
+TimeoutStartSec=60
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
