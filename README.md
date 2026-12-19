@@ -11,9 +11,80 @@ There is no idle timer to configure: wl-lgtv follows the desktop's own screen-of
 compositor announces each change as a Wayland event (`org_kde_kwin_dpms` on KDE Plasma), so the
 daemon sleeps until something actually happens. No polling loops.
 
-> **Status:** work in progress, not usable yet.
+> **Status:** early. Tested on one setup: an LG C5 (webOS 26) on KDE Plasma 6.8, Fedora 45.
 
 Why it is built this way: [docs/DESIGN.md](docs/DESIGN.md).
+
+## Requirements
+
+- An LG webOS TV on the same network, with **TV On With Mobile** (Wake-on-LAN) enabled in its
+  settings. It is needed on a wired connection too. **Always Ready** makes waking faster.
+- KDE Plasma on Wayland. Other compositors are not supported yet.
+- systemd, and avahi/nss-mdns if you configure the TV by name (`LGwebOSTV.local`).
+- Rust, to build it.
+
+## Install
+
+Build it and install the binary:
+
+```sh
+cargo build --release
+sudo install -m 755 target/release/wl-lgtv /usr/local/bin/
+```
+
+Install the boot and shutdown unit. It runs as your user, and its first start creates
+`/var/lib/wl-lgtv`, owned by you:
+
+```sh
+sed "s/@USER@/$USER/" systemd/wl-lgtv-power.service \
+  | sudo tee /etc/systemd/system/wl-lgtv-power.service > /dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable --now wl-lgtv-power.service
+```
+
+Write `/var/lib/wl-lgtv/config.toml` (no `sudo` needed):
+
+```toml
+host = "LGwebOSTV.local"     # the TV's name or IP address
+mac = "30:34:db:c5:b1:ce"    # the TV's MAC address, for waking it
+standby_delay_secs = 600     # standby this long after the screen goes off; 0 = never
+```
+
+Pair with the TV. Accept the prompt that appears on its screen:
+
+```sh
+wl-lgtv pair
+```
+
+Install the session unit, which follows the screen while you are logged in:
+
+```sh
+install -Dm 644 systemd/wl-lgtv-session.service ~/.config/systemd/user/wl-lgtv-session.service
+systemctl --user daemon-reload
+systemctl --user enable --now wl-lgtv-session.service
+```
+
+## Use
+
+It runs by itself. To see what it did:
+
+```sh
+journalctl --user -u wl-lgtv-session    # screen off and on
+journalctl -u wl-lgtv-power             # boot and shutdown
+```
+
+The same actions work by hand: `wl-lgtv status`, `on`, `off`, `screen-off`. Exit codes: 0 done,
+1 error, 2 TV unreachable, 3 not paired.
+
+## Uninstall
+
+```sh
+systemctl --user disable --now wl-lgtv-session.service
+rm ~/.config/systemd/user/wl-lgtv-session.service
+sudo systemctl disable --now wl-lgtv-power.service   # stopping it leaves the TV on
+sudo rm /etc/systemd/system/wl-lgtv-power.service /usr/local/bin/wl-lgtv
+sudo rm -r /var/lib/wl-lgtv
+```
 
 ## Origin
 
