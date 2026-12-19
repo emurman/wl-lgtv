@@ -15,3 +15,4 @@ pub mod ops;
 pub mod paths;
 pub mod state;
 pub mod tv;
+pub mod wol;
