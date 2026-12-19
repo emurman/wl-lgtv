@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
+use crate::addr::Lookup;
 use crate::config::Config;
 use crate::exit::Exit;
 use crate::ops;
@@ -93,7 +94,7 @@ fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Re
         Command::Pair => ops::pair(dir, config, within(ops::PAIR_BUDGET))?,
         Command::Status => ops::status(dir, config, within(ops::STATUS_BUDGET))?,
         Command::On => ops::on(dir, config, within(ops::ON_BUDGET))?,
-        Command::Off => ops::off(dir, config, within(ops::OFF_BUDGET))?,
+        Command::Off => ops::off(dir, config, within(ops::OFF_BUDGET), Lookup::Resolve)?,
         Command::ScreenOff => ops::screen_off(dir, config, within(ops::SCREEN_OFF_BUDGET))?,
         other => anyhow::bail!("`{}` is not implemented yet", name(other)),
     };
