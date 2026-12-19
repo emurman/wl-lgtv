@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::exit::Exit;
 use crate::ops;
 use crate::paths::{self, StateDir};
+use crate::session;
 use crate::tv::TvError;
 
 #[derive(Debug, Parser)]
@@ -93,9 +94,14 @@ fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Re
     let output = match command {
         Command::Pair => ops::pair(dir, config, within(ops::PAIR_BUDGET))?,
         Command::Status => ops::status(dir, config, within(ops::STATUS_BUDGET))?,
-        Command::On => ops::on(dir, config, within(ops::ON_BUDGET))?,
-        Command::Off => ops::off(dir, config, within(ops::OFF_BUDGET), Lookup::Resolve)?,
-        Command::ScreenOff => ops::screen_off(dir, config, within(ops::SCREEN_OFF_BUDGET))?,
+        Command::On => ops::on(dir, config, within(ops::ON_BUDGET))?.to_string(),
+        Command::Off => {
+            ops::off(dir, config, within(ops::OFF_BUDGET), Lookup::Resolve)?.to_string()
+        }
+        Command::ScreenOff => {
+            ops::screen_off(dir, config, within(ops::SCREEN_OFF_BUDGET))?.to_string()
+        }
+        Command::Session => return session::run(dir, config),
         other => anyhow::bail!("`{}` is not implemented yet", name(other)),
     };
     println!("{output}");

@@ -7,6 +7,7 @@
 //! the state lock for its whole run, so the two units never talk to the TV at once (DESIGN.md §5).
 
 use std::cell::{Cell, RefCell};
+use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use crate::addr::{self, Lookup, Source};
 use crate::config::Config;
 use crate::paths::StateDir;
+use crate::policy::TvState;
 use crate::state::{self, State};
 use crate::tv::{CertPin, Connection, Trust, TvError};
 use crate::wol;
@@ -52,6 +54,37 @@ const AWAKE_STATES: [&str; 3] = ["Active", "Screen Off", "Screen Saver"];
 /// sends variants such as "Request Power Off Logo" and "Prepare Active Standby" (aiowebostv's
 /// `POWER_OFF_PROCESSING`); "Request Screen Saver" is not one.
 const GOING_DOWN: [&str; 3] = ["power off", "active standby", "suspend"];
+
+/// What `on`, `off` or `screen-off` achieved: the state they left the TV in, for the session's
+/// policy, and a line for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub state: TvState,
+    pub text: String,
+}
+
+impl Outcome {
+    fn new(state: TvState, text: impl Into<String>) -> Self {
+        Outcome {
+            state,
+            text: text.into(),
+        }
+    }
+
+    fn already_standby(detail: Option<&str>) -> Self {
+        let text = match detail {
+            Some(detail) => format!("TV already in standby ({detail})"),
+            None => "TV already in standby".into(),
+        };
+        Outcome::new(TvState::Standby, text)
+    }
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
 
 /// Pairs with the TV (the user accepts a prompt on its screen) and pins its certificate.
 ///
@@ -102,7 +135,7 @@ pub fn status(dir: &StateDir, config: &Config, deadline: Instant) -> Result<Stri
 /// Wakes the TV and turns its screen on, following upstream's sequence: magic packet, then poll
 /// once a second, resending the packet after every poll that does not reach the TV or finds it in
 /// standby; once it is awake, turn the screen on (`-102`, "already on", counts as success).
-pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> {
+pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<Outcome> {
     let mut tv = Tv::open(dir, config, deadline, Lookup::Resolve)?;
     // No lookup before the first packet: it can take seconds, and the broadcast needs no address.
     let target = RefCell::new(Target::new(tv.cached_ip()));
@@ -123,9 +156,12 @@ pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> 
     if let Some(ip) = target.into_inner().ip {
         tv.remember(ip);
     }
-    Ok(format!(
-        "TV on (was {}, attempt {}/{WAKE_ATTEMPTS})",
-        woke.state, woke.attempt
+    Ok(Outcome::new(
+        TvState::On,
+        format!(
+            "TV on (was {}, attempt {}/{WAKE_ATTEMPTS})",
+            woke.state, woke.attempt
+        ),
     ))
 }
 
@@ -177,13 +213,13 @@ impl Target {
 /// Puts the TV into standby. A TV that already is, or is on its way there, counts as success and
 /// is left alone: `turnOff` could otherwise wake it (bscpylgtv checks first for that reason).
 /// At shutdown pass [`Lookup::CachedOnly`]: names are not resolved then (DESIGN.md §2).
-pub fn off(dir: &StateDir, config: &Config, deadline: Instant, lookup: Lookup) -> Result<String> {
+pub fn off(dir: &StateDir, config: &Config, deadline: Instant, lookup: Lookup) -> Result<Outcome> {
     command(dir, config, deadline, lookup, turn_off)
 }
 
 /// Turns the TV's screen off and leaves the TV on, so the picture comes straight back. A screen
 /// that is already off, or a TV in standby, counts as success.
-pub fn screen_off(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> {
+pub fn screen_off(dir: &StateDir, config: &Config, deadline: Instant) -> Result<Outcome> {
     command(dir, config, deadline, Lookup::Resolve, turn_screen_off)
 }
 
@@ -192,8 +228,8 @@ fn command(
     config: &Config,
     deadline: Instant,
     lookup: Lookup,
-    f: fn(&mut Connection) -> Result<String, TvError>,
-) -> Result<String> {
+    f: fn(&mut Connection) -> Result<Outcome, TvError>,
+) -> Result<Outcome> {
     let mut tv = Tv::open(dir, config, deadline, lookup)?;
     let ip = tv.ip()?;
     match tv.call(ip, f) {
@@ -202,7 +238,7 @@ fn command(
             Ok(done)
         }
         // Not remembered, as in `status`.
-        Err(TvError::Asleep) => Ok(ALREADY_STANDBY.into()),
+        Err(TvError::Asleep) => Ok(Outcome::already_standby(None)),
         Err(err) => Err(err.into()),
     }
 }
@@ -212,35 +248,34 @@ fn lookup_wait(deadline: Instant) -> Duration {
     addr::LOOKUP_WAIT.min(deadline.saturating_duration_since(Instant::now()))
 }
 
-const ALREADY_STANDBY: &str = "TV already in standby";
-
-fn turn_off(conn: &mut Connection) -> Result<String, TvError> {
+fn turn_off(conn: &mut Connection) -> Result<Outcome, TvError> {
     let reply = conn.request(GET_POWER_STATE, json!({}))?;
     if let Some(state) = standby_or_going_down(&reply) {
-        return Ok(format!("{ALREADY_STANDBY} ({state})"));
+        return Ok(Outcome::already_standby(Some(&state)));
     }
     let sent = conn.send_request(POWER_OFF, json!({}))?;
     match conn.reply(sent, OFF_REPLY_WAIT) {
-        Ok(_) => Ok("TV off".into()),
+        Ok(_) => Ok(Outcome::new(TvState::Standby, "TV off")),
         // The request went out; a TV that shuts down need not answer it first.
-        Err(TvError::Asleep | TvError::TimedOut | TvError::Unreachable(_)) => {
-            Ok("TV off (sent; the TV did not confirm before going away)".into())
-        }
+        Err(TvError::Asleep | TvError::TimedOut | TvError::Unreachable(_)) => Ok(Outcome::new(
+            TvState::Standby,
+            "TV off (sent; the TV did not confirm before going away)",
+        )),
         Err(err) => Err(err),
     }
 }
 
-fn turn_screen_off(conn: &mut Connection) -> Result<String, TvError> {
+fn turn_screen_off(conn: &mut Connection) -> Result<Outcome, TvError> {
     let reply = conn.request(GET_POWER_STATE, json!({}))?;
     if let Some(state) = standby_or_going_down(&reply) {
-        return Ok(format!("{ALREADY_STANDBY} ({state})"));
+        return Ok(Outcome::already_standby(Some(&state)));
     }
     if power_state(&reply) == "Screen Off" {
-        return Ok("TV screen already off".into());
+        return Ok(Outcome::new(TvState::ScreenOff, "TV screen already off"));
     }
     // standbyMode "active" keeps the screen recoverable over the network; "passive" would not.
     conn.request(TURN_OFF_SCREEN, json!({"standbyMode": "active"}))?;
-    Ok("TV screen off".into())
+    Ok(Outcome::new(TvState::ScreenOff, "TV screen off"))
 }
 
 fn power_state(reply: &Value) -> &str {
@@ -590,10 +625,10 @@ mod tests {
         let dir = StateDir::new(tmp.path());
         let config = Config::parse("host = \"192.0.2.1\"\nmac = \"aa:bb:cc:dd:ee:ff\"\n").unwrap();
         for result in [
-            status(&dir, &config, later()),
-            on(&dir, &config, later()),
-            off(&dir, &config, later(), Lookup::CachedOnly),
-            screen_off(&dir, &config, later()),
+            status(&dir, &config, later()).map(drop),
+            on(&dir, &config, later()).map(drop),
+            off(&dir, &config, later(), Lookup::CachedOnly).map(drop),
+            screen_off(&dir, &config, later()).map(drop),
         ] {
             let err = result.unwrap_err();
             assert!(
@@ -758,8 +793,8 @@ mod tests {
     fn against(
         state: Value,
         other: impl Fn() -> Answer + Send + 'static,
-        f: fn(&mut Connection) -> Result<String, TvError>,
-    ) -> (Result<String, TvError>, Vec<String>) {
+        f: fn(&mut Connection) -> Result<Outcome, TvError>,
+    ) -> (Result<Outcome, TvError>, Vec<String>) {
         let (mut conn, asked) = fake_tv(move |uri| {
             if uri == GET_POWER_STATE {
                 let mut reply = state.clone();
@@ -781,14 +816,16 @@ mod tests {
     #[test]
     fn off_turns_off_an_awake_tv() {
         let (result, asked) = against(json!({"state": "Active"}), ok, turn_off);
-        assert_eq!(result.unwrap(), "TV off");
+        assert_eq!(result.unwrap(), Outcome::new(TvState::Standby, "TV off"));
         assert_eq!(asked, [GET_POWER_STATE, POWER_OFF]);
     }
 
     #[test]
     fn off_counts_a_tv_that_goes_away_without_a_reply_as_off() {
         let (result, asked) = against(json!({"state": "Active"}), || Answer::Close1008, turn_off);
-        assert!(result.unwrap().starts_with("TV off"));
+        let outcome = result.unwrap();
+        assert_eq!(outcome.state, TvState::Standby);
+        assert!(outcome.text.starts_with("TV off"), "{outcome}");
         assert_eq!(asked, [GET_POWER_STATE, POWER_OFF]);
     }
 
@@ -799,7 +836,9 @@ mod tests {
             json!({"state": "Active", "processing": "Request Power Off Logo"}),
         ] {
             let (result, asked) = against(state, ok, turn_off);
-            assert!(result.unwrap().starts_with(ALREADY_STANDBY));
+            let outcome = result.unwrap();
+            assert_eq!(outcome.state, TvState::Standby);
+            assert!(outcome.text.starts_with("TV already in standby"));
             assert_eq!(asked, [GET_POWER_STATE]);
         }
     }
@@ -814,15 +853,21 @@ mod tests {
     #[test]
     fn screen_off_turns_off_an_awake_screen_only() {
         let (result, asked) = against(json!({"state": "Active"}), ok, turn_screen_off);
-        assert_eq!(result.unwrap(), "TV screen off");
+        assert_eq!(
+            result.unwrap(),
+            Outcome::new(TvState::ScreenOff, "TV screen off")
+        );
         assert_eq!(asked, [GET_POWER_STATE, TURN_OFF_SCREEN]);
 
         let (result, asked) = against(json!({"state": "Screen Off"}), ok, turn_screen_off);
-        assert_eq!(result.unwrap(), "TV screen already off");
+        assert_eq!(
+            result.unwrap(),
+            Outcome::new(TvState::ScreenOff, "TV screen already off")
+        );
         assert_eq!(asked, [GET_POWER_STATE]);
 
         let (result, asked) = against(json!({"state": "Active Standby"}), ok, turn_screen_off);
-        assert!(result.unwrap().starts_with(ALREADY_STANDBY));
+        assert_eq!(result.unwrap().state, TvState::Standby);
         assert_eq!(asked, [GET_POWER_STATE]);
     }
 }

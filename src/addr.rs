@@ -8,6 +8,7 @@
 //! answers `.local` names, may already be gone (DESIGN.md §2).
 
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -97,15 +98,33 @@ fn resolve_name(name: &str, wait: Duration) -> Result<IpAddr, TvError> {
     }
 }
 
+/// Resolver threads still running, abandoned ones included, and the most allowed. The session
+/// runs for days; a resolver that hangs must not leave a new thread behind on every retry.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+const MAX_RUNNING: usize = 4;
+
 /// Runs `f` on its own thread; `None` if it has not finished within `wait`.
 fn within<T: Send + 'static>(
     wait: Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<Option<T>> {
+    /// One running lookup; released when dropped, also by a panic or a thread that never started.
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let previous = RUNNING.fetch_add(1, Ordering::SeqCst);
+    let slot = Slot;
+    if previous >= MAX_RUNNING {
+        return Err(std::io::Error::other("earlier lookups are still running"));
+    }
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("resolve".into())
         .spawn(move || {
+            let _slot = slot;
             // The receiver is gone if we stopped waiting; nothing to do then.
             let _ = tx.send(f());
         })?;
