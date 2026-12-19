@@ -128,7 +128,7 @@ up stale work.
 
 Dependencies: `tungstenite` + `rustls` (blocking TLS websocket), `wayland-client` +
 `wayland-protocols-plasma`, `zbus` with its blocking API (systemd and logind), `serde` + `toml`,
-`sha2`, `clap`.
+`sha2`, `clap`, `anyhow` (error context in the binary; typed errors where callers branch on them).
 
 ### Data flow
 
