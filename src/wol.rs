@@ -26,12 +26,16 @@ pub fn magic_packet(mac: &MacAddr) -> [u8; 102] {
 /// the TV's last address, which reaches one across a router (as upstream does). Failures are
 /// returned only for logging: callers resend every second anyway.
 pub fn send(mac: &MacAddr, last_ip: Option<IpAddr>) -> io::Result<()> {
+    send_to_port(mac, last_ip, WOL_PORT)
+}
+
+fn send_to_port(mac: &MacAddr, last_ip: Option<IpAddr>, port: u16) -> io::Result<()> {
     let packet = magic_packet(mac);
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.set_broadcast(true)?;
-    let broadcast = socket.send_to(&packet, (Ipv4Addr::BROADCAST, WOL_PORT));
+    let broadcast = socket.send_to(&packet, (Ipv4Addr::BROADCAST, port));
     if let Some(ip @ IpAddr::V4(_)) = last_ip {
-        socket.send_to(&packet, SocketAddr::new(ip, WOL_PORT))?;
+        socket.send_to(&packet, SocketAddr::new(ip, port))?;
     }
     broadcast.map(drop)
 }
@@ -48,5 +52,19 @@ mod tests {
         for repeat in packet[6..].as_chunks::<6>().0 {
             assert_eq!(*repeat, mac.0);
         }
+    }
+
+    #[test]
+    fn send_reaches_the_last_address() {
+        let mac = MacAddr([0x30, 0x34, 0xdb, 0xc5, 0xb1, 0xce]);
+        let tv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        tv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let port = tv.local_addr().unwrap().port();
+        // The broadcast half may fail in a sandbox without a network; only the unicast is checked.
+        let _ = send_to_port(&mac, Some(Ipv4Addr::LOCALHOST.into()), port);
+        let mut buf = [0; 200];
+        let (len, _) = tv.recv_from(&mut buf).unwrap();
+        assert_eq!(buf[..len], magic_packet(&mac));
     }
 }

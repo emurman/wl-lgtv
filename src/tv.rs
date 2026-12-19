@@ -226,14 +226,30 @@ pub struct Connection {
     /// Budget for one registration or request, however much unrelated traffic arrives meanwhile.
     io_timeout: Duration,
     prompt_timeout: Duration,
+    /// The end of the whole operation: no step waits past it, whatever its own budget.
+    deadline: Instant,
+}
+
+/// The time left until `deadline`, or [`TvError::TimedOut`] if there is none.
+fn time_left(deadline: Instant) -> Result<Duration, TvError> {
+    match deadline.saturating_duration_since(Instant::now()) {
+        left if left.is_zero() => Err(TvError::TimedOut),
+        left => Ok(left),
+    }
 }
 
 impl Connection {
-    pub fn open(ip: IpAddr, trust: Trust) -> Result<Self, TvError> {
-        Self::open_at(SocketAddr::new(ip, WSS_PORT), trust)
+    /// Connects and completes the TLS and websocket handshakes. Every step of this connection,
+    /// these included, ends by `deadline`.
+    pub fn open(ip: IpAddr, trust: Trust, deadline: Instant) -> Result<Self, TvError> {
+        Self::open_at(SocketAddr::new(ip, WSS_PORT), trust, deadline)
     }
 
-    fn open_at(addr: SocketAddr, trust: Trust) -> Result<Self, TvError> {
+    pub(crate) fn open_at(
+        addr: SocketAddr,
+        trust: Trust,
+        deadline: Instant,
+    ) -> Result<Self, TvError> {
         // rustls deprecated its *ring* provider for lacking post-quantum key exchange. The TV offers
         // only classical key exchange anyway, and *ring* builds without a C/CMake toolchain.
         #[allow(deprecated)]
@@ -255,13 +271,15 @@ impl Connection {
         let tls = ClientConnection::new(Arc::new(config), ServerName::IpAddress(addr.ip().into()))
             .map_err(|err| TvError::Tls(format!("setup: {err}")))?;
 
-        let tcp =
-            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| match err.kind() {
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => TvError::TimedOut,
-                _ => TvError::Unreachable(format!("{addr}: {err}")),
-            })?;
-        tcp.set_read_timeout(Some(IO_TIMEOUT))
-            .and_then(|()| tcp.set_write_timeout(Some(IO_TIMEOUT)))
+        let connect = CONNECT_TIMEOUT.min(time_left(deadline)?);
+        let tcp = TcpStream::connect_timeout(&addr, connect).map_err(|err| match err.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => TvError::TimedOut,
+            _ => TvError::Unreachable(format!("{addr}: {err}")),
+        })?;
+        // Bounds the handshakes below; `recv` narrows the read timeout further for each message.
+        let io = IO_TIMEOUT.min(time_left(deadline)?);
+        tcp.set_read_timeout(Some(io))
+            .and_then(|()| tcp.set_write_timeout(Some(io)))
             .map_err(|err| TvError::Unreachable(format!("{addr}: {err}")))?;
 
         let key_changed = || match (trust, *seen.lock().unwrap_or_else(|e| e.into_inner())) {
@@ -286,7 +304,13 @@ impl Connection {
             next_id: 1,
             io_timeout: IO_TIMEOUT,
             prompt_timeout: PROMPT_TIMEOUT,
+            deadline,
         })
+    }
+
+    /// `now + budget`, but never past the operation's deadline.
+    fn step_deadline(&self, budget: Duration) -> Instant {
+        (Instant::now() + budget).min(self.deadline)
     }
 
     /// The certificate the TV presented on this connection.
@@ -304,7 +328,7 @@ impl Connection {
             return Err(TvError::NotPaired);
         }
         self.send(&registration(key))?;
-        let mut deadline = Instant::now() + self.io_timeout;
+        let mut deadline = self.step_deadline(self.io_timeout);
         let mut prompted = false;
         loop {
             let msg = match self.recv(deadline) {
@@ -319,7 +343,7 @@ impl Connection {
                 }
                 RegisterStep::Prompt if allow_prompt => {
                     prompted = true;
-                    deadline = Instant::now() + self.prompt_timeout;
+                    deadline = self.step_deadline(self.prompt_timeout);
                 }
                 RegisterStep::Prompt => return Err(TvError::NotPaired),
                 RegisterStep::Unsupported(kind) => {
@@ -342,14 +366,30 @@ impl Connection {
 
     /// Sends one request and waits for its reply, returning the reply's payload.
     pub fn request(&mut self, uri: &str, payload: Value) -> Result<Value, TvError> {
+        let sent = self.send_request(uri, payload)?;
+        self.reply(sent, self.io_timeout)
+    }
+
+    /// Sends a request without waiting for its reply: for `turnOff`, whose reply a TV that is
+    /// shutting down may never send (bscpylgtv, aiowebostv). Pass the result to
+    /// [`reply`](Connection::reply) to wait for one anyway.
+    pub fn send_request(&mut self, uri: &str, payload: Value) -> Result<Sent, TvError> {
         let id = format!("wl-lgtv-{}", self.next_id);
         self.next_id += 1;
         self.send(&json!({ "id": id, "type": "request", "uri": format!("ssap://{uri}"), "payload": payload }))?;
-        let deadline = Instant::now() + self.io_timeout;
+        Ok(Sent {
+            id,
+            uri: uri.to_owned(),
+        })
+    }
+
+    /// Waits up to `wait` (and never past the deadline) for the reply to a sent request.
+    pub fn reply(&mut self, sent: Sent, wait: Duration) -> Result<Value, TvError> {
+        let deadline = self.step_deadline(wait);
         loop {
             let msg = self.recv(deadline)?;
-            if msg.get("id").and_then(Value::as_str) == Some(id.as_str()) {
-                return parse_reply(uri, msg);
+            if msg.get("id").and_then(Value::as_str) == Some(sent.id.as_str()) {
+                return parse_reply(&sent.uri, msg);
             }
         }
     }
@@ -389,6 +429,13 @@ impl Connection {
             }
         }
     }
+}
+
+/// A request that went out and has not been answered yet.
+#[derive(Debug)]
+pub struct Sent {
+    id: String,
+    uri: String,
 }
 
 fn socket_error(err: tungstenite::Error) -> TvError {
@@ -629,9 +676,10 @@ mod tests {
     }
 }
 
-/// The client against a scripted TLS websocket server on loopback, standing in for the TV.
+/// The client against a scripted TLS websocket server on loopback, standing in for the TV. `ops`
+/// tests use it too.
 #[cfg(test)]
-mod fake_tv {
+pub(crate) mod fake_tv {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
@@ -641,10 +689,17 @@ mod fake_tv {
     use rustls::{ServerConfig, ServerConnection};
     use tungstenite::protocol::CloseFrame;
 
-    type Server = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
+    pub(crate) type Server = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
+
+    /// A deadline no test reaches.
+    pub(crate) fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
 
     /// Serves one client with `script`, then holds the socket until the client hangs up.
-    fn serve(script: impl FnOnce(&mut Server) + Send + 'static) -> (SocketAddr, CertPin) {
+    pub(crate) fn serve(
+        script: impl FnOnce(&mut Server) + Send + 'static,
+    ) -> (SocketAddr, CertPin) {
         let certified = rcgen::generate_simple_self_signed(vec!["tv.test".into()]).unwrap();
         let pin = CertPin::of(certified.cert.der());
         let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
@@ -672,7 +727,7 @@ mod fake_tv {
         (addr, pin)
     }
 
-    fn recv(ws: &mut Server) -> Value {
+    pub(crate) fn recv(ws: &mut Server) -> Value {
         loop {
             if let Message::Text(text) = ws.read().unwrap() {
                 return serde_json::from_str(&text).unwrap();
@@ -680,11 +735,11 @@ mod fake_tv {
         }
     }
 
-    fn send(ws: &mut Server, msg: Value) {
+    pub(crate) fn send(ws: &mut Server, msg: Value) {
         ws.send(Message::text(msg.to_string())).unwrap();
     }
 
-    fn accept_key(ws: &mut Server) {
+    pub(crate) fn accept_key(ws: &mut Server) {
         let reg = recv(ws);
         let key = reg["payload"]["client-key"].clone();
         send(
@@ -693,7 +748,7 @@ mod fake_tv {
         );
     }
 
-    fn quick(conn: &mut Connection) {
+    pub(crate) fn quick(conn: &mut Connection) {
         conn.io_timeout = Duration::from_millis(300);
         conn.prompt_timeout = Duration::from_millis(300);
     }
@@ -711,7 +766,7 @@ mod fake_tv {
                 json!({"type": "registered", "id": "register_0", "payload": {"client-key": "new"}}),
             );
         });
-        let mut conn = Connection::open_at(addr, Trust::FirstUse).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::FirstUse, later()).unwrap();
         assert_eq!(conn.cert(), pin);
         assert_eq!(conn.register(None, true).unwrap(), "new");
     }
@@ -730,7 +785,7 @@ mod fake_tv {
             let reply = json!({"type": "response", "id": req["id"], "payload": {"returnValue": ok, "state": "Active"}});
             send(ws, reply);
         });
-        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin), later()).unwrap();
         assert_eq!(conn.register(Some("key"), false).unwrap(), "key");
         let reply = conn.request("com.webos.service.tvpower/power/getPowerState", json!({}));
         assert_eq!(reply.unwrap()["state"], "Active");
@@ -740,7 +795,7 @@ mod fake_tv {
     fn wrong_pin_is_key_changed_before_anything_is_sent() {
         let (addr, pin) = serve(|_| panic!("the handshake must not complete"));
         let pinned = CertPin([0; 32]);
-        match Connection::open_at(addr, Trust::Pinned(pinned)) {
+        match Connection::open_at(addr, Trust::Pinned(pinned), later()) {
             Err(TvError::KeyChanged { pinned: p, seen }) => assert_eq!((p, seen), (pinned, pin)),
             other => panic!("{:?}", other.err()),
         }
@@ -756,7 +811,7 @@ mod fake_tv {
             };
             let _ = ws.close(Some(frame));
         });
-        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin), later()).unwrap();
         assert!(matches!(
             conn.register(Some("key"), false),
             Err(TvError::Asleep)
@@ -772,7 +827,7 @@ mod fake_tv {
             recv(ws);
             send(ws, reply);
         });
-        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin), later()).unwrap();
         assert!(matches!(
             conn.register(Some("key"), false),
             Err(TvError::NotReady(_))
@@ -782,7 +837,7 @@ mod fake_tv {
             recv(ws);
             send(ws, error);
         });
-        let mut conn = Connection::open_at(addr, Trust::FirstUse).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::FirstUse, later()).unwrap();
         assert!(matches!(
             conn.register(None, true),
             Err(TvError::Rejected { .. })
@@ -798,7 +853,7 @@ mod fake_tv {
                 json!({"type": "response", "id": "register_0", "payload": {"pairingType": "PROMPT"}}),
             );
         });
-        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin), later()).unwrap();
         assert!(matches!(
             conn.register(Some("stale"), false),
             Err(TvError::NotPaired)
@@ -817,7 +872,7 @@ mod fake_tv {
                 thread::sleep(Duration::from_millis(20));
             }
         });
-        let mut conn = Connection::open_at(addr, Trust::FirstUse).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::FirstUse, later()).unwrap();
         quick(&mut conn);
         let start = Instant::now();
         assert!(matches!(
@@ -836,7 +891,7 @@ mod fake_tv {
                 thread::sleep(Duration::from_millis(20));
             }
         });
-        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin), later()).unwrap();
         quick(&mut conn);
         conn.register(Some("key"), false).unwrap();
         let start = Instant::now();
@@ -845,6 +900,55 @@ mod fake_tv {
             Err(TvError::TimedOut)
         ));
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_operation_deadline_caps_every_step() {
+        let (addr, pin) = serve(|_| {});
+        assert!(matches!(
+            Connection::open_at(addr, Trust::Pinned(pin), Instant::now()),
+            Err(TvError::TimedOut)
+        ));
+
+        // A TV that registers and then never answers: the request ends at the operation's
+        // deadline, well before its own 10 s budget.
+        let (addr, pin) = serve(|ws| {
+            accept_key(ws);
+            recv(ws);
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin), deadline).unwrap();
+        conn.register(Some("key"), false).unwrap();
+        assert!(matches!(
+            conn.request("x", json!({})),
+            Err(TvError::TimedOut)
+        ));
+        let late = Instant::now().saturating_duration_since(deadline);
+        assert!(
+            late < Duration::from_millis(500),
+            "{late:?} past the deadline"
+        );
+    }
+
+    #[test]
+    fn a_request_can_be_sent_without_waiting() {
+        let (addr, pin) = serve(|ws| {
+            accept_key(ws);
+            let req = recv(ws);
+            assert_eq!(req["uri"], "ssap://system/turnOff");
+            let frame = CloseFrame {
+                code: CloseCode::Policy,
+                reason: "Try Again Later".into(),
+            };
+            let _ = ws.close(Some(frame));
+        });
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin), later()).unwrap();
+        conn.register(Some("key"), false).unwrap();
+        let sent = conn.send_request("system/turnOff", json!({})).unwrap();
+        assert!(matches!(
+            conn.reply(sent, Duration::from_secs(2)),
+            Err(TvError::Asleep)
+        ));
     }
 
     #[test]
