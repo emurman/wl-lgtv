@@ -25,6 +25,39 @@ Why it is built this way: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Install
 
+With the TV on, from a clone of this repository:
+
+```sh
+./install.sh
+```
+
+It asks for `sudo` where it needs it, and:
+
+1. builds the program and installs it as `/usr/local/bin/wl-lgtv`;
+2. installs and enables the boot/shutdown service, which runs as you and keeps its files in
+   `/var/lib/wl-lgtv`;
+3. writes `/var/lib/wl-lgtv/config.toml`: it asks for the TV's address (Enter for
+   `LGwebOSTV.local`) and finds its MAC address on the network;
+4. pairs with the TV: accept the prompt on its screen;
+5. installs and starts the session service, which follows the screen while you are logged in.
+
+Run it again to update. `./install.sh --uninstall` removes everything but the config and pairing.
+
+`config.toml` looks like this:
+
+```toml
+host = "LGwebOSTV.local"     # the TV's name or IP address
+mac = "aa:bb:cc:dd:ee:ff"    # the TV's MAC address, for waking it
+standby_delay_secs = 600     # standby this long after the screen goes off; 0 = never
+```
+
+The TV shows its IP and MAC address under *Settings → General → About This TV*. Use the MAC of
+the connection the TV actually uses: wired and Wi-Fi have different ones, and the wrong one never
+wakes it.
+
+<details>
+<summary>Install by hand</summary>
+
 Build it and install the binary:
 
 ```sh
@@ -45,16 +78,7 @@ sudo systemctl enable --now wl-lgtv-power.service
 
 Write `/var/lib/wl-lgtv/config.toml` (no `sudo` needed):
 
-```toml
-host = "LGwebOSTV.local"     # the TV's name or IP address
-mac = "aa:bb:cc:dd:ee:ff"    # the TV's MAC address, for waking it
-standby_delay_secs = 600     # standby this long after the screen goes off; 0 = never
-```
-
-The TV shows its IP and MAC address under *Settings → General → About This TV* (or the network
-settings). Use the MAC of the connection the TV actually uses: wired and Wi-Fi have different
-ones, and the wrong one never wakes it. `ip neigh` on the PC also lists it once the TV has been
-reached.
+(contents as above)
 
 Pair with the TV. Accept the prompt that appears on its screen:
 
@@ -69,6 +93,8 @@ install -Dm 644 systemd/wl-lgtv-session.service ~/.config/systemd/user/wl-lgtv-s
 systemctl --user daemon-reload
 systemctl --user enable --now wl-lgtv-session.service
 ```
+
+</details>
 
 ## Use
 
@@ -88,13 +114,8 @@ After editing `config.toml`, restart the session so it reads the change:
 ## Uninstall
 
 ```sh
-systemctl --user disable --now wl-lgtv-session.service
-rm ~/.config/systemd/user/wl-lgtv-session.service
-systemctl --user daemon-reload
-sudo systemctl disable --now wl-lgtv-power.service   # stopping it leaves the TV on
-sudo rm /etc/systemd/system/wl-lgtv-power.service /usr/local/bin/wl-lgtv
-sudo systemctl daemon-reload
-sudo rm -r /var/lib/wl-lgtv
+./install.sh --uninstall
+sudo rm -r /var/lib/wl-lgtv    # the config and pairing, if you want them gone too
 ```
 
 ## Origin
