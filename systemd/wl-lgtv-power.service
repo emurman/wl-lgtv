@@ -13,9 +13,12 @@ RemainAfterExit=yes
 User=@USER@
 StateDirectory=wl-lgtv
 StateDirectoryMode=0700
-# The leading "-" is a second guard: a failed start would make systemd skip ExecStop.
 ExecStart=-/usr/local/bin/wl-lgtv power start
-ExecStop=/usr/local/bin/wl-lgtv power stop
+# ExecStopPost, not ExecStop: it also runs when the start failed or was still running, e.g. a
+# power-off during a slow boot-time wake. It asks systemd first, so only a power-off turns the TV
+# off.
+ExecStopPost=/usr/local/bin/wl-lgtv power stop
+NoNewPrivileges=yes
 TimeoutStartSec=60
 TimeoutStopSec=15
 

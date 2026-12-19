@@ -27,8 +27,8 @@ use crate::system;
 /// waits for the next event without any timeout.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
-/// For asking systemd whether the system is shutting down, before turning the TV or its screen
-/// on or off. Only when acting, never while idle.
+/// For asking systemd whether the system is shutting down, before turning the TV on or its
+/// screen off. Only when acting, never while idle.
 const STOPPING_WAIT: Duration = Duration::from_secs(1);
 
 /// Runs until the screen listener ends, which is an error: systemd restarts the unit.
@@ -94,6 +94,31 @@ fn run_loop(
     }
 }
 
+/// During shutdown the screen may come back on as the session ends; turning the TV on then would
+/// undo the power-off, and even a screen-off talks to a TV that is shutting down, which could wake
+/// it (DESIGN.md §5). Powering off is always fine. `None` means go ahead. If systemd cannot say,
+/// the action waits for a retry rather than risk it: the query fails most when PID 1 is busiest,
+/// during shutdown.
+fn shutdown_guard(action: Action, stopping: impl FnOnce() -> Result<bool>) -> Option<Event> {
+    if action == Action::PowerOff {
+        return None;
+    }
+    let word = action_word(action);
+    match stopping() {
+        Ok(false) => None,
+        Ok(true) => {
+            eprintln!("wl-lgtv: {word}: skipped, the system is shutting down");
+            Some(Event::Failed(Failure::Fatal))
+        }
+        Err(err) => {
+            eprintln!(
+                "wl-lgtv: {word}: postponed, cannot tell whether the system is shutting down: {err:#}"
+            );
+            Some(Event::Failed(Failure::Retry))
+        }
+    }
+}
+
 /// How long to wait for the next event when the policy wants to be asked again at `at`.
 fn wait_for(at: Time, now: Time) -> Duration {
     at.0.saturating_sub(now.0).min(MAX_WAIT)
@@ -117,14 +142,8 @@ fn action_word(action: Action) -> &'static str {
 
 /// Runs one operation and logs what happened (the journal, under the user unit).
 fn act(dir: &StateDir, config: &Config, action: Action) -> Event {
-    // During shutdown the screen may come back on as the session ends; turning the TV on then
-    // would undo the power-off (DESIGN.md §5). Turning it off is always fine.
-    if action != Action::PowerOff && system::stopping(STOPPING_WAIT).unwrap_or(false) {
-        eprintln!(
-            "wl-lgtv: {}: skipped, the system is shutting down",
-            action_word(action)
-        );
-        return Event::Failed(Failure::Fatal);
+    if let Some(skipped) = shutdown_guard(action, || system::stopping(STOPPING_WAIT)) {
+        return skipped;
     }
     let start = Instant::now();
     let result = match action {
@@ -273,6 +292,25 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn nothing_but_power_off_runs_while_the_system_stops() {
+        for action in [Action::TurnOn, Action::ScreenOff] {
+            assert_eq!(shutdown_guard(action, || Ok(false)), None);
+            assert_eq!(
+                shutdown_guard(action, || Ok(true)),
+                Some(Event::Failed(Failure::Fatal))
+            );
+            assert_eq!(
+                shutdown_guard(action, || Err(anyhow::anyhow!("no bus"))),
+                Some(Event::Failed(Failure::Retry))
+            );
+        }
+        assert_eq!(
+            shutdown_guard(Action::PowerOff, || panic!("not asked")),
+            None
+        );
     }
 
     #[test]
