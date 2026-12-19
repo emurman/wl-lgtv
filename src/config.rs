@@ -7,61 +7,127 @@
 //!
 //! Read-only to the program. Values the program learns at run time (the TV's IP, the client key,
 //! the pinned public key) live in `state.toml` instead, so this file only ever holds what the user
-//! typed.
+//! typed. Every field validates itself while deserializing, so a `Config` that exists is valid.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// Where both units keep their files (DESIGN.md §5: on the root filesystem, not in `/home`).
-pub const DEFAULT_DIR: &str = "/var/lib/wl-lgtv";
-pub const FILE_NAME: &str = "config.toml";
+use crate::paths::StateDir;
 
 /// Upstream's escalation delay: powering off 10 min after screen-off lands the TV in Always Ready
 /// before its own ~13 min deep-standby timer fires (DESIGN.md §4).
 const DEFAULT_STANDBY_DELAY_SECS: u64 = 600;
 
+/// Longer delays are almost certainly typos, and unbounded ones overflow `Instant` arithmetic.
+const MAX_STANDBY_DELAY_SECS: u64 = 24 * 60 * 60;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The TV's mDNS name (e.g. `LGwebOSTV.local`) or IP address.
-    pub host: String,
+    pub host: Host,
     /// The TV's MAC address, the target of the wake-on-LAN packet.
     pub mac: MacAddr,
-    /// Seconds between the TV's screen going off and the TV going into standby; 0 = never.
-    #[serde(default = "default_standby_delay_secs")]
-    pub standby_delay_secs: u64,
-}
-
-fn default_standby_delay_secs() -> u64 {
-    DEFAULT_STANDBY_DELAY_SECS
+    #[serde(default, rename = "standby_delay_secs")]
+    standby_delay: StandbyDelay,
 }
 
 impl Config {
-    pub fn path(dir: &Path) -> PathBuf {
-        dir.join(FILE_NAME)
-    }
-
-    pub fn load(dir: &Path) -> Result<Self> {
-        let path = Self::path(dir);
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
+    pub fn load(dir: &StateDir) -> Result<Self> {
+        let path = dir.config();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+                "{} does not exist: create it with the TV's `host` and `mac` (see README)",
+                path.display()
+            ),
+            Err(err) => return Err(err).with_context(|| format!("cannot read {}", path.display())),
+        };
         Self::parse(&text).with_context(|| format!("invalid configuration in {}", path.display()))
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Config = toml::from_str(text)?;
-        if config.host.trim().is_empty() {
-            bail!("`host` is empty: set it to the TV's name (e.g. \"LGwebOSTV.local\") or IP");
-        }
-        Ok(config)
+        Ok(toml::from_str(text)?)
+    }
+
+    /// How long after screen-off the TV goes into standby; `None` means never.
+    pub fn standby_delay(&self) -> Option<Duration> {
+        self.standby_delay.0
     }
 }
 
-/// A MAC address, written `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff`, any case.
+/// `standby_delay_secs` in the file: 0 means never, otherwise 1 s to 1 day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StandbyDelay(Option<Duration>);
+
+impl Default for StandbyDelay {
+    fn default() -> Self {
+        Self(Some(Duration::from_secs(DEFAULT_STANDBY_DELAY_SECS)))
+    }
+}
+
+impl<'de> Deserialize<'de> for StandbyDelay {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u64::deserialize(deserializer)? {
+            0 => Ok(Self(None)),
+            secs if secs <= MAX_STANDBY_DELAY_SECS => Ok(Self(Some(Duration::from_secs(secs)))),
+            secs => Err(serde::de::Error::custom(format!(
+                "{secs} s is more than a day; use 0 to never put the TV into standby"
+            ))),
+        }
+    }
+}
+
+/// Where the TV is: a literal IP address, or a name that is resolved while the system is running
+/// (DESIGN.md §2). Written without scheme or port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    Ip(IpAddr),
+    Name(String),
+}
+
+impl FromStr for Host {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Ok(ip) = s.parse::<IpAddr>() {
+            return Ok(Host::Ip(ip));
+        }
+        let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.';
+        if s.is_empty() || !s.chars().all(is_name_char) || s.starts_with(['.', '-']) {
+            return Err(format!(
+                "`{s}` is not a host name or IP address; write it without scheme or port, \
+                 e.g. \"LGwebOSTV.local\" or \"192.168.1.50\""
+            ));
+        }
+        Ok(Host::Name(s.to_owned()))
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Host::Ip(ip) => ip.fmt(f),
+            Host::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Host {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A MAC address, written `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff`, any case. Only unicast
+/// addresses: anything else can never be a wake-on-LAN target.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MacAddr(pub [u8; 6]);
 
@@ -84,6 +150,11 @@ impl FromStr for MacAddr {
         if parts.next().is_some() {
             return Err(invalid());
         }
+        if bytes == [0; 6] || bytes[0] & 1 == 1 {
+            return Err(format!(
+                "`{s}` is not a device's MAC address (all-zero, broadcast or multicast)"
+            ));
+        }
         Ok(MacAddr(bytes))
     }
 }
@@ -103,8 +174,9 @@ impl fmt::Debug for MacAddr {
 
 impl<'de> Deserialize<'de> for MacAddr {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -114,31 +186,48 @@ mod tests {
 
     const MAC: [u8; 6] = [0x30, 0x34, 0xdb, 0xc5, 0xb1, 0xce];
 
+    fn err(text: &str) -> String {
+        format!("{:#}", Config::parse(text).unwrap_err())
+    }
+
     #[test]
     fn minimal_config_gets_default_standby_delay() {
         let config =
             Config::parse("host = \"LGwebOSTV.local\"\nmac = \"30:34:db:c5:b1:ce\"\n").unwrap();
-        assert_eq!(config.host, "LGwebOSTV.local");
+        assert_eq!(config.host, Host::Name("LGwebOSTV.local".into()));
         assert_eq!(config.mac, MacAddr(MAC));
-        assert_eq!(config.standby_delay_secs, 600);
+        assert_eq!(config.standby_delay(), Some(Duration::from_secs(600)));
     }
 
     #[test]
-    fn standby_delay_zero_is_allowed() {
+    fn ip_host_dashed_mac_and_never_standby() {
         let config = Config::parse(
-            "host = \"10.0.0.2\"\nmac = \"30:34:db:c5:b1:ce\"\nstandby_delay_secs = 0\n",
+            "host = \"10.0.0.2\"\nmac = \"30-34-DB-C5-B1-CE\"\nstandby_delay_secs = 0\n",
         )
         .unwrap();
-        assert_eq!(config.standby_delay_secs, 0);
+        assert_eq!(config.host, Host::Ip("10.0.0.2".parse().unwrap()));
+        assert_eq!(config.mac, MacAddr(MAC));
+        assert_eq!(config.standby_delay(), None);
+        assert_eq!(
+            "fe80::1".parse::<Host>().unwrap(),
+            Host::Ip("fe80::1".parse().unwrap())
+        );
     }
 
     #[test]
-    fn mac_accepts_dashes_and_upper_case() {
-        assert_eq!(
-            "30-34-DB-C5-B1-CE".parse::<MacAddr>().unwrap(),
-            MacAddr(MAC)
-        );
-        assert_eq!(MacAddr(MAC).to_string(), "30:34:db:c5:b1:ce");
+    fn host_rejects_scheme_port_and_whitespace() {
+        for bad in [
+            "",
+            " tv.local ",
+            "http://tv",
+            "tv:3001",
+            "tv/x",
+            ".tv",
+            "-tv",
+            "t v",
+        ] {
+            assert!(bad.parse::<Host>().is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
@@ -155,31 +244,50 @@ mod tests {
         ] {
             assert!(bad.parse::<MacAddr>().is_err(), "accepted {bad:?}");
         }
+        assert_eq!(MacAddr(MAC).to_string(), "30:34:db:c5:b1:ce");
     }
 
     #[test]
-    fn missing_or_empty_fields_are_errors() {
-        assert!(Config::parse("mac = \"30:34:db:c5:b1:ce\"\n").is_err());
-        assert!(Config::parse("host = \"LGwebOSTV.local\"\n").is_err());
-        assert!(Config::parse("host = \"  \"\nmac = \"30:34:db:c5:b1:ce\"\n").is_err());
+    fn mac_rejects_non_unicast() {
+        for bad in [
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "01:00:5e:00:00:01",
+        ] {
+            assert!(bad.parse::<MacAddr>().is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
-    fn unknown_keys_are_rejected() {
-        let err = Config::parse("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nhots = \"x\"\n")
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("hots"), "{err:#}");
+    fn errors_name_the_offending_field() {
+        assert!(err("mac = \"30:34:db:c5:b1:ce\"\n").contains("host"));
+        assert!(err("host = \"tv\"\n").contains("mac"));
+        assert!(err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nhots = \"x\"\n").contains("hots"));
+        assert!(err("host = \"tv\"\nmac = 123\n").contains("mac"));
+        assert!(
+            err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nstandby_delay_secs = -1\n")
+                .contains("standby_delay_secs")
+        );
+        assert!(
+            err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nstandby_delay_secs = \"600\"\n")
+                .contains("standby_delay_secs")
+        );
+        assert!(err("host = \"tv\"\nmac = \"30:34:db:c5:b1:ce\"\nstandby_delay_secs = 9223372036854775807\n")
+            .contains("more than a day"));
     }
 
     #[test]
-    fn load_names_the_file_in_errors() {
+    fn load_names_the_file_and_hints_on_first_run() {
         let dir = tempfile::tempdir().unwrap();
-        let err = Config::load(dir.path()).unwrap_err();
-        assert!(format!("{err:#}").contains("config.toml"), "{err:#}");
+        let dir = StateDir::new(dir.path());
+        let msg = format!("{:#}", Config::load(&dir).unwrap_err());
+        assert!(
+            msg.contains("config.toml") && msg.contains("create it"),
+            "{msg}"
+        );
 
-        std::fs::write(Config::path(dir.path()), "host = \"tv\"\nmac = \"nope\"\n").unwrap();
-        let err = Config::load(dir.path()).unwrap_err();
-        let msg = format!("{err:#}");
+        std::fs::write(dir.config(), "host = \"tv\"\nmac = \"nope\"\n").unwrap();
+        let msg = format!("{:#}", Config::load(&dir).unwrap_err());
         assert!(msg.contains("config.toml") && msg.contains("nope"), "{msg}");
     }
 }

@@ -8,6 +8,7 @@
 
 use std::process::ExitCode;
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     Ok = 0,
@@ -19,5 +20,18 @@ pub enum Exit {
 impl From<Exit> for ExitCode {
     fn from(exit: Exit) -> Self {
         ExitCode::from(exit as u8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_match_upstream() {
+        assert_eq!(
+            [Exit::Ok, Exit::Error, Exit::Unreachable, Exit::NotPaired].map(|e| e as u8),
+            [0, 1, 2, 3]
+        );
     }
 }
