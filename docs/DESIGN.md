@@ -97,11 +97,11 @@ mounted until after every unit has stopped, so the shutdown path never depends o
 
 - `config.toml`: TV host (name or IP), MAC, standby delay (default 600 s, `0` = never). Written by
   the user, read-only to the program.
-- `state.toml`: client key, last good IP, pinned TV public key. Mode 0600 in a 0700 directory.
+- `state.toml`: client key, last good IP, pinned TV certificate (SHA-256). Mode 0600 in a 0700 directory.
 - `lock`: `flock`ed around every TV operation and every state read-modify-write, so the two
   processes neither talk to the TV at once nor lose each other's state updates.
 
-The CLI subcommands (`pair`, `pair --repin`, `status`, `on`, `off`, `screen-off`) use the same code.
+The CLI subcommands (`pair`, `status`, `on`, `off`, `screen-off`) use the same code.
 
 ### Synchronous by design
 
@@ -147,9 +147,12 @@ logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ 
 - The TV's certificate is pinned: `pair` records its SHA-256, and every later connection must
   present the same certificate. The custom rustls verifier still verifies the handshake signature
   against it (`verify_tls12_signature` / `verify_tls13_signature`), so a copied certificate without
-  its private key is useless. A mismatch is a loud `KeyChanged` error; `pair --repin` re-records
-  the certificate without a new pairing prompt. Wake-on-LAN needs no TLS, so the TV still wakes
-  even with a stale pin.
+  its private key is useless. A mismatch is a loud `KeyChanged` error, never retried, and the
+  client key is not sent. The fix is a fresh `pair`, which needs the prompt on the TV's screen;
+  there is deliberately no "re-pin with the old key", since that would hand the key to whatever
+  answered. Wake-on-LAN needs no TLS, so the TV still wakes even with a stale pin.
+- Every step has a deadline that unrelated traffic cannot extend (10 s per registration or request,
+  130 s for the pairing prompt), and the state lock is taken with a bounded wait.
 - **What the pin does not do:** the C5's certificate (CN "LGE TV SSG", issued by "LGE SSG
   Intermediate CA", valid 2018–2034) is very likely the same on many LG TVs. The pin stops an
   arbitrary device on the network from posing as the TV; it cannot stop someone who extracted

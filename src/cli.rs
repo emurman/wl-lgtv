@@ -33,11 +33,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Pair with the TV: accept the prompt that appears on its screen.
-    Pair {
-        /// Keep the existing pairing and only re-pin the TV's public key (after a firmware update).
-        #[arg(long)]
-        repin: bool,
-    },
+    Pair,
     /// Print the TV's power state.
     Status,
     /// Wake the TV and turn its screen on.
@@ -93,7 +89,7 @@ fn execute(cli: &Cli) -> Exit {
 
 fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Result<()> {
     let output = match command {
-        Command::Pair { repin } => ops::pair(dir, config, *repin)?,
+        Command::Pair => ops::pair(dir, config)?,
         Command::Status => ops::status(dir, config)?,
         other => anyhow::bail!("`{}` is not implemented yet", name(other)),
     };
@@ -103,7 +99,7 @@ fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Re
 
 fn name(command: &Command) -> &'static str {
     match command {
-        Command::Pair { .. } => "pair",
+        Command::Pair => "pair",
         Command::Status => "status",
         Command::On => "on",
         Command::Off => "off",
@@ -131,7 +127,10 @@ fn failure_exit(command: &Command, err: &anyhow::Error) -> Exit {
         return Exit::Ok;
     }
     match err.downcast_ref::<TvError>() {
-        Some(TvError::Unreachable(_) | TvError::Asleep) => Exit::Unreachable,
+        // Worth retrying later: the network, or a TV that is asleep or still starting up.
+        Some(
+            TvError::Unreachable(_) | TvError::TimedOut | TvError::Asleep | TvError::NotReady(_),
+        ) => Exit::Unreachable,
         Some(TvError::NotPaired) => Exit::NotPaired,
         _ => Exit::Error,
     }
@@ -159,7 +158,7 @@ mod tests {
     fn power_start_never_fails_other_commands_do() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(execute(&cli(dir.path(), &["power", "start"])), Exit::Ok);
-        for args in [&["status"][..], &["power", "stop"], &["pair", "--repin"]] {
+        for args in [&["status"][..], &["power", "stop"], &["pair"]] {
             assert_eq!(execute(&cli(dir.path(), args)), Exit::Error, "{args:?}");
         }
     }
@@ -174,6 +173,34 @@ mod tests {
         assert_eq!(
             Cli::parse_from(["wl-lgtv", "--dir", "/x", "status"]).dir,
             PathBuf::from("/x")
+        );
+    }
+
+    #[test]
+    fn tv_errors_map_to_upstreams_exit_codes() {
+        let status = Command::Status;
+        let exit = |err: TvError| failure_exit(&status, &anyhow::Error::new(err).context("status"));
+        assert_eq!(exit(TvError::Unreachable("x".into())), Exit::Unreachable);
+        assert_eq!(exit(TvError::TimedOut), Exit::Unreachable);
+        assert_eq!(exit(TvError::Asleep), Exit::Unreachable);
+        assert_eq!(exit(TvError::NotReady("x".into())), Exit::Unreachable);
+        assert_eq!(exit(TvError::NotPaired), Exit::NotPaired);
+        assert_eq!(exit(TvError::PromptUnanswered), Exit::Error);
+        assert_eq!(exit(TvError::Tls("bad signature".into())), Exit::Error);
+        let pin = crate::tv::CertPin([0; 32]);
+        assert_eq!(
+            exit(TvError::KeyChanged {
+                pinned: pin,
+                seen: pin
+            }),
+            Exit::Error
+        );
+        let power_start = Command::Power {
+            action: PowerAction::Start,
+        };
+        assert_eq!(
+            failure_exit(&power_start, &TvError::TimedOut.into()),
+            Exit::Ok
         );
     }
 }

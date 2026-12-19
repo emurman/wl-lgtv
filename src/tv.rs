@@ -13,8 +13,9 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -34,10 +35,19 @@ const PROMPT_TIMEOUT: Duration = Duration::from_secs(130);
 pub enum TvError {
     /// The TV is in standby: it closes the websocket with 1008 "Try Again Later" (DESIGN.md §4).
     Asleep,
-    /// No TCP connection, a timeout, or a name that does not resolve.
+    /// No TCP connection, or a name that does not resolve.
     Unreachable(String),
+    /// The TV did not answer within the time allowed for the step.
+    TimedOut,
     /// No client key, or the TV wants to show a pairing prompt for the one we have.
     NotPaired,
+    /// The TV refused a registration with a known key. A paired TV does this while it boots, and
+    /// the next attempt succeeds (aiowebostv), so callers retry it like an unreachable TV.
+    NotReady(String),
+    /// Nobody accepted the pairing prompt on the TV in time.
+    PromptUnanswered,
+    /// The TLS handshake failed for a reason other than the pin, e.g. a bad signature.
+    Tls(String),
     /// The TV's certificate is not the one recorded at pairing.
     KeyChanged { pinned: CertPin, seen: CertPin },
     /// The TV refused the registration or a request.
@@ -55,11 +65,20 @@ impl fmt::Display for TvError {
         match self {
             TvError::Asleep => write!(f, "the TV is in standby"),
             TvError::Unreachable(why) => write!(f, "the TV is unreachable: {why}"),
+            TvError::TimedOut => write!(f, "the TV did not answer in time"),
             TvError::NotPaired => write!(f, "not paired with the TV: run `wl-lgtv pair`"),
+            TvError::NotReady(why) => {
+                write!(f, "the TV is not ready yet (registration refused: {why})")
+            }
+            TvError::PromptUnanswered => {
+                write!(f, "nobody accepted the prompt on the TV within two minutes")
+            }
+            TvError::Tls(why) => write!(f, "secure connection to the TV failed: {why}"),
             TvError::KeyChanged { pinned, seen } => write!(
                 f,
-                "the TV's certificate changed (pinned {pinned}, now {seen}); if the TV just got a \
-                 firmware update, run `wl-lgtv pair --repin`"
+                "the TV's certificate changed (pinned {pinned}, now {seen}). This may not be the \
+                 TV. If the TV was reset or updated, run `wl-lgtv pair`: it needs the prompt on \
+                 the TV's screen, so nothing secret is sent to whatever answered"
             ),
             TvError::Rejected {
                 what,
@@ -199,15 +218,22 @@ impl ServerCertVerifier for PinVerifier {
 
 type Socket = WebSocket<StreamOwned<ClientConnection, TcpStream>>;
 
-/// An open, not yet registered connection.
+/// An open connection; [`register`](Connection::register) it before sending requests.
 pub struct Connection {
     socket: Socket,
     cert: CertPin,
     next_id: u64,
+    /// Budget for one registration or request, however much unrelated traffic arrives meanwhile.
+    io_timeout: Duration,
+    prompt_timeout: Duration,
 }
 
 impl Connection {
     pub fn open(ip: IpAddr, trust: Trust) -> Result<Self, TvError> {
+        Self::open_at(SocketAddr::new(ip, WSS_PORT), trust)
+    }
+
+    fn open_at(addr: SocketAddr, trust: Trust) -> Result<Self, TvError> {
         // rustls deprecated its *ring* provider for lacking post-quantum key exchange. The TV offers
         // only classical key exchange anyway, and *ring* builds without a C/CMake toolchain.
         #[allow(deprecated)]
@@ -218,18 +244,22 @@ impl Connection {
             seen: Arc::clone(&seen),
             algorithms: provider.signature_verification_algorithms,
         };
-        let config = ClientConfig::builder_with_provider(provider)
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|err| TvError::Protocol(format!("TLS setup: {err}")))?
+            .map_err(|err| TvError::Tls(format!("setup: {err}")))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
-        let tls = ClientConnection::new(Arc::new(config), ServerName::IpAddress(ip.into()))
-            .map_err(|err| TvError::Protocol(format!("TLS setup: {err}")))?;
+        // A resumed session would skip `verify_server_cert`, and with it the pin.
+        config.resumption = Resumption::disabled();
+        let tls = ClientConnection::new(Arc::new(config), ServerName::IpAddress(addr.ip().into()))
+            .map_err(|err| TvError::Tls(format!("setup: {err}")))?;
 
-        let addr = SocketAddr::new(ip, WSS_PORT);
-        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-            .map_err(|err| TvError::Unreachable(format!("{addr}: {err}")))?;
+        let tcp =
+            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| match err.kind() {
+                ErrorKind::TimedOut | ErrorKind::WouldBlock => TvError::TimedOut,
+                _ => TvError::Unreachable(format!("{addr}: {err}")),
+            })?;
         tcp.set_read_timeout(Some(IO_TIMEOUT))
             .and_then(|()| tcp.set_write_timeout(Some(IO_TIMEOUT)))
             .map_err(|err| TvError::Unreachable(format!("{addr}: {err}")))?;
@@ -246,18 +276,16 @@ impl Connection {
             Err(HandshakeError::Failure(err)) => {
                 return Err(key_changed().unwrap_or_else(|| socket_error(err)));
             }
-            Err(HandshakeError::Interrupted(_)) => {
-                return Err(TvError::Unreachable(format!(
-                    "{addr}: timed out during the handshake"
-                )));
-            }
+            Err(HandshakeError::Interrupted(_)) => return Err(TvError::TimedOut),
         };
         let cert = (*seen.lock().unwrap_or_else(|e| e.into_inner()))
-            .ok_or_else(|| TvError::Protocol("no TLS certificate seen".into()))?;
+            .ok_or_else(|| TvError::Tls("no certificate seen".into()))?;
         Ok(Connection {
             socket,
             cert,
             next_id: 1,
+            io_timeout: IO_TIMEOUT,
+            prompt_timeout: PROMPT_TIMEOUT,
         })
     }
 
@@ -269,26 +297,40 @@ impl Connection {
     /// Registers with `key`, or without one to start pairing. Returns the client key.
     ///
     /// With `allow_prompt` false a pairing prompt counts as [`TvError::NotPaired`] and the
-    /// connection is dropped, which withdraws the prompt: background commands must never put a
-    /// dialog on the screen.
+    /// connection is dropped, which should withdraw the prompt: background commands must never
+    /// put a dialog on the screen.
     pub fn register(&mut self, key: Option<&str>, allow_prompt: bool) -> Result<String, TvError> {
         if key.is_none() && !allow_prompt {
             return Err(TvError::NotPaired);
         }
         self.send(&registration(key))?;
+        let mut deadline = Instant::now() + self.io_timeout;
+        let mut prompted = false;
         loop {
-            let msg = self.recv()?;
+            let msg = match self.recv(deadline) {
+                Err(TvError::TimedOut) if prompted => return Err(TvError::PromptUnanswered),
+                other => other?,
+            };
             match register_step(&msg) {
                 RegisterStep::Registered(new_key) => {
                     return new_key.or(key.map(str::to_owned)).ok_or_else(|| {
                         TvError::Protocol("registered without a client key".into())
                     });
                 }
-                RegisterStep::Prompt if allow_prompt => self.set_read_timeout(PROMPT_TIMEOUT)?,
+                RegisterStep::Prompt if allow_prompt => {
+                    prompted = true;
+                    deadline = Instant::now() + self.prompt_timeout;
+                }
                 RegisterStep::Prompt => return Err(TvError::NotPaired),
+                RegisterStep::Unsupported(kind) => {
+                    return Err(TvError::Protocol(format!(
+                        "the TV asks for pairing type {kind}; only PROMPT is supported"
+                    )));
+                }
+                RegisterStep::Error(text) if key.is_some() => return Err(TvError::NotReady(text)),
                 RegisterStep::Error(text) => {
                     return Err(TvError::Rejected {
-                        what: "the registration".into(),
+                        what: "the pairing".into(),
                         code: None,
                         text,
                     });
@@ -302,10 +344,10 @@ impl Connection {
     pub fn request(&mut self, uri: &str, payload: Value) -> Result<Value, TvError> {
         let id = format!("wl-lgtv-{}", self.next_id);
         self.next_id += 1;
-        self.set_read_timeout(IO_TIMEOUT)?;
         self.send(&json!({ "id": id, "type": "request", "uri": format!("ssap://{uri}"), "payload": payload }))?;
+        let deadline = Instant::now() + self.io_timeout;
         loop {
-            let msg = self.recv()?;
+            let msg = self.recv(deadline)?;
             if msg.get("id").and_then(Value::as_str) == Some(id.as_str()) {
                 return parse_reply(uri, msg);
             }
@@ -318,8 +360,18 @@ impl Connection {
             .map_err(socket_error)
     }
 
-    fn recv(&mut self) -> Result<Value, TvError> {
+    /// The next JSON message, skipping control frames; fails once `deadline` has passed.
+    fn recv(&mut self, deadline: Instant) -> Result<Value, TvError> {
         loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(TvError::TimedOut);
+            }
+            self.socket
+                .get_mut()
+                .sock
+                .set_read_timeout(Some(left))
+                .map_err(|err| TvError::Unreachable(err.to_string()))?;
             match self.socket.read().map_err(socket_error)? {
                 Message::Text(text) => {
                     return serde_json::from_str(&text)
@@ -337,28 +389,28 @@ impl Connection {
             }
         }
     }
-
-    fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), TvError> {
-        self.socket
-            .get_mut()
-            .sock
-            .set_read_timeout(Some(timeout))
-            .map_err(|err| TvError::Unreachable(err.to_string()))
-    }
 }
 
 fn socket_error(err: tungstenite::Error) -> TvError {
     match err {
+        // Our own TLS stream reports rustls errors as I/O errors wrapping a `rustls::Error`.
+        tungstenite::Error::Io(io)
+            if io
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>()) =>
+        {
+            TvError::Tls(io.to_string())
+        }
         tungstenite::Error::Io(io)
             if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
         {
-            TvError::Unreachable("timed out".into())
+            TvError::TimedOut
         }
         tungstenite::Error::Io(io) => TvError::Unreachable(io.to_string()),
         tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
             TvError::Unreachable("connection closed".into())
         }
-        tungstenite::Error::Tls(tls) => TvError::Protocol(format!("TLS: {tls}")),
+        tungstenite::Error::Tls(tls) => TvError::Tls(tls.to_string()),
         other => TvError::Protocol(other.to_string()),
     }
 }
@@ -430,6 +482,7 @@ const PERMISSIONS: &[&str] = &[
 enum RegisterStep {
     Registered(Option<String>),
     Prompt,
+    Unsupported(String),
     Error(String),
     Unrelated,
 }
@@ -446,14 +499,14 @@ fn register_step(msg: &Value) -> RegisterStep {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         ),
-        Some("response")
-            if payload
-                .and_then(|p| p.get("pairingType"))
-                .and_then(Value::as_str)
-                == Some("PROMPT") =>
+        Some("response") => match payload
+            .and_then(|p| p.get("pairingType"))
+            .and_then(Value::as_str)
         {
-            RegisterStep::Prompt
-        }
+            Some("PROMPT") => RegisterStep::Prompt,
+            Some(other) => RegisterStep::Unsupported(other.to_owned()),
+            None => RegisterStep::Unrelated,
+        },
         Some("error") => RegisterStep::Error(
             msg.get("error")
                 .and_then(Value::as_str)
@@ -537,6 +590,9 @@ mod tests {
             register_step(&err),
             RegisterStep::Error("403 cancelled".into())
         );
+        let pin =
+            json!({"type": "response", "id": "register_0", "payload": {"pairingType": "PIN"}});
+        assert_eq!(register_step(&pin), RegisterStep::Unsupported("PIN".into()));
         let other = json!({"type": "registered", "id": "something_else", "payload": {}});
         assert_eq!(register_step(&other), RegisterStep::Unrelated);
     }
@@ -570,5 +626,233 @@ mod tests {
         assert_eq!(pin.to_string().parse::<CertPin>().unwrap(), pin);
         assert!("abc".parse::<CertPin>().is_err());
         assert!("zz".repeat(32).parse::<CertPin>().is_err());
+    }
+}
+
+/// The client against a scripted TLS websocket server on loopback, standing in for the TV.
+#[cfg(test)]
+mod fake_tv {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection};
+    use tungstenite::protocol::CloseFrame;
+
+    type Server = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
+
+    /// Serves one client with `script`, then holds the socket until the client hangs up.
+    fn serve(script: impl FnOnce(&mut Server) + Send + 'static) -> (SocketAddr, CertPin) {
+        let certified = rcgen::generate_simple_self_signed(vec!["tv.test".into()]).unwrap();
+        let pin = CertPin::of(certified.cert.der());
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(key),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let tls = ServerConnection::new(Arc::new(config)).unwrap();
+            if let Ok(mut ws) = tungstenite::accept(StreamOwned::new(tls, tcp)) {
+                script(&mut ws);
+                while ws.read().is_ok() {}
+            }
+        });
+        (addr, pin)
+    }
+
+    fn recv(ws: &mut Server) -> Value {
+        loop {
+            if let Message::Text(text) = ws.read().unwrap() {
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
+
+    fn send(ws: &mut Server, msg: Value) {
+        ws.send(Message::text(msg.to_string())).unwrap();
+    }
+
+    fn accept_key(ws: &mut Server) {
+        let reg = recv(ws);
+        let key = reg["payload"]["client-key"].clone();
+        send(
+            ws,
+            json!({"type": "registered", "id": "register_0", "payload": {"client-key": key}}),
+        );
+    }
+
+    fn quick(conn: &mut Connection) {
+        conn.io_timeout = Duration::from_millis(300);
+        conn.prompt_timeout = Duration::from_millis(300);
+    }
+
+    #[test]
+    fn pairing_waits_for_the_prompt_and_reports_the_certificate() {
+        let (addr, pin) = serve(|ws| {
+            let reg = recv(ws);
+            assert!(reg["payload"].get("client-key").is_none());
+            let prompt = json!({"type": "response", "id": "register_0", "payload": {"pairingType": "PROMPT"}});
+            send(ws, prompt);
+            thread::sleep(Duration::from_millis(100));
+            send(
+                ws,
+                json!({"type": "registered", "id": "register_0", "payload": {"client-key": "new"}}),
+            );
+        });
+        let mut conn = Connection::open_at(addr, Trust::FirstUse).unwrap();
+        assert_eq!(conn.cert(), pin);
+        assert_eq!(conn.register(None, true).unwrap(), "new");
+    }
+
+    #[test]
+    fn pinned_request_skips_unrelated_traffic() {
+        let (addr, pin) = serve(|ws| {
+            accept_key(ws);
+            let req = recv(ws);
+            send(
+                ws,
+                json!({"type": "response", "id": "someone-else", "payload": {"returnValue": true}}),
+            );
+            ws.send(Message::Ping(Default::default())).unwrap();
+            let ok = req["uri"] == "ssap://com.webos.service.tvpower/power/getPowerState";
+            let reply = json!({"type": "response", "id": req["id"], "payload": {"returnValue": ok, "state": "Active"}});
+            send(ws, reply);
+        });
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        assert_eq!(conn.register(Some("key"), false).unwrap(), "key");
+        let reply = conn.request("com.webos.service.tvpower/power/getPowerState", json!({}));
+        assert_eq!(reply.unwrap()["state"], "Active");
+    }
+
+    #[test]
+    fn wrong_pin_is_key_changed_before_anything_is_sent() {
+        let (addr, pin) = serve(|_| panic!("the handshake must not complete"));
+        let pinned = CertPin([0; 32]);
+        match Connection::open_at(addr, Trust::Pinned(pinned)) {
+            Err(TvError::KeyChanged { pinned: p, seen }) => assert_eq!((p, seen), (pinned, pin)),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn close_1008_is_asleep() {
+        let (addr, pin) = serve(|ws| {
+            recv(ws);
+            let frame = CloseFrame {
+                code: CloseCode::Policy,
+                reason: "Try Again Later".into(),
+            };
+            let _ = ws.close(Some(frame));
+        });
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        assert!(matches!(
+            conn.register(Some("key"), false),
+            Err(TvError::Asleep)
+        ));
+    }
+
+    #[test]
+    fn registration_errors_with_a_key_are_retryable() {
+        let error =
+            json!({"type": "error", "id": "register_0", "error": "500 booting", "payload": {}});
+        let reply = error.clone();
+        let (addr, pin) = serve(move |ws| {
+            recv(ws);
+            send(ws, reply);
+        });
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        assert!(matches!(
+            conn.register(Some("key"), false),
+            Err(TvError::NotReady(_))
+        ));
+
+        let (addr, _) = serve(move |ws| {
+            recv(ws);
+            send(ws, error);
+        });
+        let mut conn = Connection::open_at(addr, Trust::FirstUse).unwrap();
+        assert!(matches!(
+            conn.register(None, true),
+            Err(TvError::Rejected { .. })
+        ));
+    }
+
+    #[test]
+    fn a_prompt_for_a_stale_key_is_not_paired() {
+        let (addr, pin) = serve(|ws| {
+            recv(ws);
+            send(
+                ws,
+                json!({"type": "response", "id": "register_0", "payload": {"pairingType": "PROMPT"}}),
+            );
+        });
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        assert!(matches!(
+            conn.register(Some("stale"), false),
+            Err(TvError::NotPaired)
+        ));
+    }
+
+    #[test]
+    fn unanswered_prompt_and_chatty_peer_hit_their_deadlines() {
+        let (addr, _) = serve(|ws| {
+            recv(ws);
+            send(
+                ws,
+                json!({"type": "response", "id": "register_0", "payload": {"pairingType": "PROMPT"}}),
+            );
+            while ws.send(Message::text(r#"{"type":"noise"}"#)).is_ok() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut conn = Connection::open_at(addr, Trust::FirstUse).unwrap();
+        quick(&mut conn);
+        let start = Instant::now();
+        assert!(matches!(
+            conn.register(None, true),
+            Err(TvError::PromptUnanswered)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let (addr, pin) = serve(|ws| {
+            accept_key(ws);
+            recv(ws);
+            while ws
+                .send(Message::text(r#"{"type":"response","id":"other"}"#))
+                .is_ok()
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut conn = Connection::open_at(addr, Trust::Pinned(pin)).unwrap();
+        quick(&mut conn);
+        conn.register(Some("key"), false).unwrap();
+        let start = Instant::now();
+        assert!(matches!(
+            conn.request("x", json!({})),
+            Err(TvError::TimedOut)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn tls_errors_are_not_network_errors() {
+        let io = std::io::Error::new(ErrorKind::InvalidData, rustls::Error::DecryptError);
+        assert!(matches!(
+            socket_error(tungstenite::Error::Io(io)),
+            TvError::Tls(_)
+        ));
     }
 }

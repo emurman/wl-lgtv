@@ -7,14 +7,16 @@
 //!
 //! Holds a credential (the client key), so it is private (0600) and replaced atomically: write a
 //! temp file, fsync, rename, fsync the directory. Both units write it, so every read-modify-write
-//! happens while holding [`lock`] (DESIGN.md §5).
+//! happens while holding the [`Lock`], which [`State::save`] demands (DESIGN.md §5).
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::StateDir;
@@ -43,7 +45,7 @@ impl State {
         }
     }
 
-    pub fn save(&self, dir: &StateDir) -> Result<()> {
+    pub fn save(&self, dir: &StateDir, _held: &Lock) -> Result<()> {
         let path = dir.state();
         let tmp = dir.path().join(".state.toml.tmp");
         let text = toml::to_string(self)?;
@@ -63,8 +65,13 @@ impl State {
     }
 }
 
-/// Takes the exclusive lock shared by both units; released when the returned file is dropped.
-pub fn lock(dir: &StateDir) -> Result<File> {
+/// The exclusive lock shared by both units (`flock` on `lock`); released when dropped.
+pub struct Lock {
+    _file: File,
+}
+
+/// Takes the lock, waiting up to `wait` for another wl-lgtv to finish with the TV.
+pub fn lock(dir: &StateDir, wait: Duration) -> Result<Lock> {
     let path = dir.lock();
     let file = OpenOptions::new()
         .write(true)
@@ -73,9 +80,23 @@ pub fn lock(dir: &StateDir) -> Result<File> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("cannot lock {}", path.display()))?;
-    Ok(file)
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Lock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => bail!(
+                "another wl-lgtv is still using the TV after {} s ({} is locked)",
+                wait.as_secs_f32(),
+                path.display()
+            ),
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("cannot lock {}", path.display()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -94,7 +115,9 @@ mod tests {
             tv_cert_sha256: Some(CertPin([7; 32])),
             last_ip: Some("192.168.1.50".parse().unwrap()),
         };
-        state.save(&dir).unwrap();
+        state
+            .save(&dir, &lock(&dir, Duration::ZERO).unwrap())
+            .unwrap();
         assert_eq!(State::load(&dir).unwrap(), state);
         let mode = std::fs::metadata(dir.state()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -102,13 +125,14 @@ mod tests {
     }
 
     #[test]
-    fn lock_is_exclusive_across_handles() {
+    fn lock_is_exclusive_and_waits_a_bounded_time() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::new(tmp.path());
-        let held = lock(&dir).unwrap();
-        let other = File::options().write(true).open(dir.lock()).unwrap();
-        assert!(other.try_lock().is_err());
+        let held = lock(&dir, Duration::ZERO).unwrap();
+        let start = Instant::now();
+        assert!(lock(&dir, Duration::from_millis(200)).is_err());
+        assert!(start.elapsed() >= Duration::from_millis(200));
         drop(held);
-        assert!(other.try_lock().is_ok());
+        assert!(lock(&dir, Duration::ZERO).is_ok());
     }
 }

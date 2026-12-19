@@ -7,6 +7,8 @@
 //! state lock for its whole run (DESIGN.md §5). `on`, `off` and `screen-off` arrive in the next
 //! piece.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use serde_json::{Value, json};
 
@@ -18,35 +20,42 @@ use crate::tv::{Connection, Trust, TvError};
 
 const GET_POWER_STATE: &str = "com.webos.service.tvpower/power/getPowerState";
 
+/// How long a command waits for another one to finish with the TV: longer than `on`'s wake loop.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
 /// Pairs with the TV (the user accepts a prompt on its screen) and pins its certificate.
-/// With `repin`, keeps the existing pairing and only records the TV's current certificate.
-pub fn pair(dir: &StateDir, config: &Config, repin: bool) -> Result<String> {
-    let _lock = state::lock(dir)?;
-    let mut state = State::load(dir)?;
+///
+/// Always a fresh pairing, also after a `KeyChanged`: the old key is never sent to a device whose
+/// certificate is not the pinned one, and only the real TV can show the prompt.
+pub fn pair(dir: &StateDir, config: &Config) -> Result<String> {
+    let lock = state::lock(dir, LOCK_WAIT)?;
+    // A broken state file must not block the one command that rewrites it.
+    let old = State::load(dir).unwrap_or_else(|err| {
+        eprintln!("wl-lgtv: {err:#}; pairing replaces it");
+        State::default()
+    });
     let ip = addr::resolve(&config.host)?;
     let mut conn = Connection::open(ip, Trust::FirstUse)?;
-    if repin {
-        // Registering with the existing key, without a prompt, proves this is the paired TV.
-        let key = state.client_key.clone().ok_or(TvError::NotPaired)?;
-        conn.register(Some(&key), false)?;
-    } else {
-        eprintln!("Accept the prompt on the TV's screen (waiting up to two minutes)...");
-        state.client_key = Some(conn.register(None, true)?);
+    eprintln!("Accept the prompt on the TV's screen (waiting up to two minutes)...");
+    let key = conn.register(None, true)?;
+    let cert = conn.cert();
+    let state = State {
+        client_key: Some(key),
+        tv_cert_sha256: Some(cert),
+        last_ip: Some(ip),
+    };
+    state.save(dir, &lock)?;
+    let mut out = format!("paired with {} ({ip}), certificate {cert}", config.host);
+    if let Some(previous) = old.tv_cert_sha256.filter(|previous| *previous != cert) {
+        out.push_str(&format!("\nthe certificate changed: it was {previous}"));
     }
-    state.tv_cert_sha256 = Some(conn.cert());
-    state.last_ip = Some(ip);
-    state.save(dir)?;
-    Ok(format!(
-        "paired with {} ({ip}), certificate {}",
-        config.host,
-        conn.cert()
-    ))
+    Ok(out)
 }
 
 /// The TV's power state as `state=...`, like upstream's `status`. A TV in standby answers with
 /// "Try Again Later", which is reported as `state=Standby` rather than as an error.
 pub fn status(dir: &StateDir, config: &Config) -> Result<String> {
-    let _lock = state::lock(dir)?;
+    let lock = state::lock(dir, LOCK_WAIT)?;
     let mut state = State::load(dir)?;
     let (key, pin) = match (state.client_key.clone(), state.tv_cert_sha256) {
         (Some(key), Some(pin)) => (key, pin),
@@ -64,7 +73,7 @@ pub fn status(dir: &StateDir, config: &Config) -> Result<String> {
     };
     if state.last_ip != Some(ip) {
         state.last_ip = Some(ip);
-        state.save(dir)?;
+        state.save(dir, &lock)?;
     }
     Ok(describe_power_state(&reply))
 }
