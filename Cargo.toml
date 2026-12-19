@@ -1,0 +1,12 @@
+[package]
+name = "wl-lgtv"
+version = "0.1.0"
+edition = "2024"
+description = "Event-driven power control for an LG webOS TV used as a Wayland desktop monitor"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/emurman/wl-lgtv"
+readme = "README.md"
+keywords = ["lg", "webos", "wayland", "oled", "idle"]
+categories = ["command-line-utilities"]
+
+[dependencies]
