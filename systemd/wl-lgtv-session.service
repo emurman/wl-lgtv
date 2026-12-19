@@ -6,6 +6,10 @@ Documentation=https://github.com/emurman/wl-lgtv
 PartOf=graphical-session.target
 After=graphical-session.target
 Requisite=graphical-session.target
+# A permanent error (a broken config, a desktop other than KDE) ends in "failed" after five
+# tries instead of restarting forever.
+StartLimitIntervalSec=10min
+StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/local/bin/wl-lgtv session

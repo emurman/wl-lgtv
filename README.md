@@ -21,7 +21,7 @@ Why it is built this way: [docs/DESIGN.md](docs/DESIGN.md).
   settings. It is needed on a wired connection too. **Always Ready** makes waking faster.
 - KDE Plasma on Wayland. Other compositors are not supported yet.
 - systemd, and avahi/nss-mdns if you configure the TV by name (`LGwebOSTV.local`).
-- Rust, to build it.
+- Rust and a C compiler, to build it (Fedora: `sudo dnf install cargo gcc`).
 
 ## Install
 
@@ -33,7 +33,8 @@ sudo install -m 755 target/release/wl-lgtv /usr/local/bin/
 ```
 
 Install the boot and shutdown unit. It runs as your user, and its first start creates
-`/var/lib/wl-lgtv`, owned by you:
+`/var/lib/wl-lgtv`, owned by you. That first start logs that `config.toml` does not exist yet,
+which is expected:
 
 ```sh
 sed "s/@USER@/$USER/" systemd/wl-lgtv-power.service \
@@ -46,9 +47,14 @@ Write `/var/lib/wl-lgtv/config.toml` (no `sudo` needed):
 
 ```toml
 host = "LGwebOSTV.local"     # the TV's name or IP address
-mac = "30:34:db:c5:b1:ce"    # the TV's MAC address, for waking it
+mac = "aa:bb:cc:dd:ee:ff"    # the TV's MAC address, for waking it
 standby_delay_secs = 600     # standby this long after the screen goes off; 0 = never
 ```
+
+The TV shows its IP and MAC address under *Settings → General → About This TV* (or the network
+settings). Use the MAC of the connection the TV actually uses: wired and Wi-Fi have different
+ones, and the wrong one never wakes it. `ip neigh` on the PC also lists it once the TV has been
+reached.
 
 Pair with the TV. Accept the prompt that appears on its screen:
 
@@ -76,13 +82,18 @@ journalctl -u wl-lgtv-power             # boot and shutdown
 The same actions work by hand: `wl-lgtv status`, `on`, `off`, `screen-off`. Exit codes: 0 done,
 1 error, 2 TV unreachable, 3 not paired.
 
+After editing `config.toml`, restart the session so it reads the change:
+`systemctl --user restart wl-lgtv-session`. Boot and shutdown read it every time.
+
 ## Uninstall
 
 ```sh
 systemctl --user disable --now wl-lgtv-session.service
 rm ~/.config/systemd/user/wl-lgtv-session.service
+systemctl --user daemon-reload
 sudo systemctl disable --now wl-lgtv-power.service   # stopping it leaves the TV on
 sudo rm /etc/systemd/system/wl-lgtv-power.service /usr/local/bin/wl-lgtv
+sudo systemctl daemon-reload
 sudo rm -r /var/lib/wl-lgtv
 ```
 
