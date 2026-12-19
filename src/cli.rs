@@ -3,8 +3,7 @@
 // (https://github.com/bassidus/lgpowercontrol).
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Command-line interface. Every command validates the configuration first; the TV logic arrives
-//! in later pieces.
+//! Command-line interface. Every command loads and validates the configuration first.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,7 +12,9 @@ use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::exit::Exit;
+use crate::ops;
 use crate::paths::{self, StateDir};
+use crate::tv::TvError;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -79,15 +80,29 @@ pub fn run() -> ExitCode {
 }
 
 fn execute(cli: &Cli) -> Exit {
-    let config = match Config::load(&StateDir::new(&cli.dir)) {
-        Ok(config) => config,
+    let dir = StateDir::new(&cli.dir);
+    let result = Config::load(&dir).and_then(|config| run_command(&cli.command, &dir, &config));
+    match result {
+        Ok(()) => Exit::Ok,
         Err(err) => {
             eprintln!("wl-lgtv: {err:#}");
-            return failure_exit(&cli.command);
+            failure_exit(&cli.command, &err)
         }
-    };
+    }
+}
 
-    let name = match &cli.command {
+fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Result<()> {
+    let output = match command {
+        Command::Pair { repin } => ops::pair(dir, config, *repin)?,
+        Command::Status => ops::status(dir, config)?,
+        other => anyhow::bail!("`{}` is not implemented yet", name(other)),
+    };
+    println!("{output}");
+    Ok(())
+}
+
+fn name(command: &Command) -> &'static str {
+    match command {
         Command::Pair { .. } => "pair",
         Command::Status => "status",
         Command::On => "on",
@@ -100,26 +115,25 @@ fn execute(cli: &Cli) -> Exit {
         Command::Power {
             action: PowerAction::Stop,
         } => "power stop",
-    };
-    eprintln!(
-        "wl-lgtv: `{name}` is not implemented yet (TV {}, MAC {})",
-        config.host, config.mac
-    );
-    failure_exit(&cli.command)
+    }
 }
 
-/// The exit code for a failed command. `power start` must never fail: systemd skips `ExecStop`
-/// for a unit whose start failed, which would leave the TV on after power-off (DESIGN.md §3).
-fn failure_exit(command: &Command) -> Exit {
+/// The exit code for a failed command: 2 unreachable, 3 not paired, 1 anything else, as upstream.
+/// `power start` must never fail: systemd skips `ExecStop` for a unit whose start failed, which
+/// would leave the TV on after power-off (DESIGN.md §3).
+fn failure_exit(command: &Command, err: &anyhow::Error) -> Exit {
     if matches!(
         command,
         Command::Power {
             action: PowerAction::Start
         }
     ) {
-        Exit::Ok
-    } else {
-        Exit::Error
+        return Exit::Ok;
+    }
+    match err.downcast_ref::<TvError>() {
+        Some(TvError::Unreachable(_) | TvError::Asleep) => Exit::Unreachable,
+        Some(TvError::NotPaired) => Exit::NotPaired,
+        _ => Exit::Error,
     }
 }
 

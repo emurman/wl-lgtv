@@ -7,7 +7,11 @@
 //!
 //! See `docs/DESIGN.md` for the decisions behind the module layout.
 
+pub mod addr;
 pub mod cli;
 pub mod config;
 pub mod exit;
+pub mod ops;
 pub mod paths;
+pub mod state;
+pub mod tv;
