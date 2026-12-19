@@ -28,6 +28,17 @@ pub enum Lookup {
     CachedOnly,
 }
 
+/// Where an address came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The configuration names an IP.
+    Configured,
+    /// A lookup just now.
+    LookedUp,
+    /// The address that last answered, when no lookup was allowed or it failed. Possibly stale.
+    Remembered,
+}
+
 /// The address to try: a configured IP as is; for a name, a lookup bounded by `wait` if allowed,
 /// else (or if it fails) `last`, the address that last answered.
 pub fn find(
@@ -35,7 +46,7 @@ pub fn find(
     last: Option<IpAddr>,
     lookup: Lookup,
     wait: Duration,
-) -> Result<IpAddr, TvError> {
+) -> Result<(IpAddr, Source), TvError> {
     find_with(host, last, lookup, |name| resolve_name(name, wait))
 }
 
@@ -44,15 +55,16 @@ fn find_with(
     last: Option<IpAddr>,
     lookup: Lookup,
     resolve: impl FnOnce(&str) -> Result<IpAddr, TvError>,
-) -> Result<IpAddr, TvError> {
+) -> Result<(IpAddr, Source), TvError> {
+    let remembered = |err| last.map(|ip| (ip, Source::Remembered)).ok_or(err);
     match (host, lookup) {
-        (Host::Ip(ip), _) => Ok(*ip),
-        (Host::Name(name), Lookup::Resolve) => resolve(name).or_else(|err| last.ok_or(err)),
-        (Host::Name(name), Lookup::CachedOnly) => last.ok_or_else(|| {
-            TvError::Unreachable(format!(
-                "no remembered address for {name}, and names are not resolved during shutdown"
-            ))
-        }),
+        (Host::Ip(ip), _) => Ok((*ip, Source::Configured)),
+        (Host::Name(name), Lookup::Resolve) => resolve(name)
+            .map(|ip| (ip, Source::LookedUp))
+            .or_else(remembered),
+        (Host::Name(name), Lookup::CachedOnly) => remembered(TvError::Unreachable(format!(
+            "no remembered address for {name}, and names are not resolved during shutdown"
+        ))),
     }
 }
 
@@ -68,23 +80,36 @@ pub fn resolve(host: &Host, wait: Duration) -> Result<IpAddr, TvError> {
 /// resolver cannot be interrupted, so it runs on its own thread; one that outlives `wait` is left
 /// to finish on its own and its answer is dropped.
 fn resolve_name(name: &str, wait: Duration) -> Result<IpAddr, TvError> {
+    // The command's deadline has passed: not worth a thread.
+    if wait.is_zero() {
+        return Err(TvError::TimedOut);
+    }
     let owned = name.to_owned();
-    within(wait, move || lookup_system(&owned)).unwrap_or_else(|| {
-        Err(TvError::Unreachable(format!(
+    match within(wait, move || lookup_system(&owned)) {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(TvError::Unreachable(format!(
             "resolving {name} took longer than {} s",
             wait.as_secs_f32()
-        )))
-    })
+        ))),
+        Err(err) => Err(TvError::Unreachable(format!(
+            "cannot start resolving {name}: {err}"
+        ))),
+    }
 }
 
 /// Runs `f` on its own thread; `None` if it has not finished within `wait`.
-fn within<T: Send + 'static>(wait: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+fn within<T: Send + 'static>(
+    wait: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<Option<T>> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        // The receiver is gone if we stopped waiting; nothing to do then.
-        let _ = tx.send(f());
-    });
-    rx.recv_timeout(wait).ok()
+    thread::Builder::new()
+        .name("resolve".into())
+        .spawn(move || {
+            // The receiver is gone if we stopped waiting; nothing to do then.
+            let _ = tx.send(f());
+        })?;
+    Ok(rx.recv_timeout(wait).ok())
 }
 
 fn lookup_system(name: &str) -> Result<IpAddr, TvError> {
@@ -123,7 +148,7 @@ mod tests {
         let host = Host::Ip(ip("192.168.1.5"));
         for lookup in [Lookup::Resolve, Lookup::CachedOnly] {
             let found = find_with(&host, Some(ip("10.0.0.1")), lookup, never).unwrap();
-            assert_eq!(found, ip("192.168.1.5"));
+            assert_eq!(found, (ip("192.168.1.5"), Source::Configured));
         }
     }
 
@@ -132,11 +157,11 @@ mod tests {
         let resolved = find_with(&name(), Some(ip("10.0.0.1")), Lookup::Resolve, |_| {
             Ok(ip("192.168.1.5"))
         });
-        assert_eq!(resolved.unwrap(), ip("192.168.1.5"));
+        assert_eq!(resolved.unwrap(), (ip("192.168.1.5"), Source::LookedUp));
 
         let failed = |_: &str| Err(TvError::Unreachable("no avahi".into()));
         let fallback = find_with(&name(), Some(ip("10.0.0.1")), Lookup::Resolve, failed);
-        assert_eq!(fallback.unwrap(), ip("10.0.0.1"));
+        assert_eq!(fallback.unwrap(), (ip("10.0.0.1"), Source::Remembered));
         assert!(matches!(
             find_with(&name(), None, Lookup::Resolve, failed),
             Err(TvError::Unreachable(why)) if why == "no avahi"
@@ -146,7 +171,7 @@ mod tests {
     #[test]
     fn shutdown_never_resolves() {
         let found = find_with(&name(), Some(ip("10.0.0.1")), Lookup::CachedOnly, never);
-        assert_eq!(found.unwrap(), ip("10.0.0.1"));
+        assert_eq!(found.unwrap(), (ip("10.0.0.1"), Source::Remembered));
         assert!(matches!(
             find_with(&name(), None, Lookup::CachedOnly, never),
             Err(TvError::Unreachable(_))
@@ -159,9 +184,13 @@ mod tests {
         let slow = within(Duration::from_millis(50), || {
             thread::sleep(Duration::from_secs(2));
         });
-        assert!(slow.is_none());
+        assert!(slow.unwrap().is_none());
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(within(Duration::from_secs(2), || 7), Some(7));
+        assert_eq!(within(Duration::from_secs(2), || 7).unwrap(), Some(7));
+        assert!(matches!(
+            resolve_name("localhost", Duration::ZERO),
+            Err(TvError::TimedOut)
+        ));
     }
 
     #[test]

@@ -6,14 +6,14 @@
 //! The operations behind the commands, built from `tv`, `wol`, `addr` and `state`. Each one holds
 //! the state lock for its whole run, so the two units never talk to the TV at once (DESIGN.md §5).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::addr::{self, Lookup};
+use crate::addr::{self, Lookup, Source};
 use crate::config::Config;
 use crate::paths::StateDir;
 use crate::state::{self, State};
@@ -92,10 +92,9 @@ pub fn status(dir: &StateDir, config: &Config, deadline: Instant) -> Result<Stri
             tv.remember(ip);
             Ok(describe_power_state(&reply))
         }
-        Err(TvError::Asleep) => {
-            tv.remember(ip);
-            Ok("state=Standby".into())
-        }
+        // Not remembered: the TV closes before it checks our key, so this does not prove it is
+        // ours rather than another LG TV with the same certificate (DESIGN.md §5).
+        Err(TvError::Asleep) => Ok("state=Standby".into()),
         Err(err) => Err(err.into()),
     }
 }
@@ -106,11 +105,10 @@ pub fn status(dir: &StateDir, config: &Config, deadline: Instant) -> Result<Stri
 pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> {
     let mut tv = Tv::open(dir, config, deadline, Lookup::Resolve)?;
     // No lookup before the first packet: it can take seconds, and the broadcast needs no address.
-    let ip = Cell::new(tv.cached_ip());
-    let resolved = Cell::new(false);
+    let target = RefCell::new(Target::new(tv.cached_ip()));
     let wake_failed = Cell::new(false);
     let wake = || {
-        if let Err(err) = wol::send(&config.mac, ip.get()) {
+        if let Err(err) = wol::send(&config.mac, target.borrow().ip) {
             // Once is enough: it is resent every second and would fail the same way.
             if !wake_failed.replace(true) {
                 eprintln!("wl-lgtv: sending the wake-up packet failed: {err}");
@@ -118,23 +116,62 @@ pub fn on(dir: &StateDir, config: &Config, deadline: Instant) -> Result<String> 
         }
     };
     let poll = || {
-        // Resolved once the packet is out. A name that does not resolve yet may once the TV is up.
-        if !resolved.get() {
-            let found = tv.ip()?;
-            ip.set(Some(found));
-            resolved.set(true);
-        }
-        let target = ip.get().expect("set when resolved");
-        tv.call(target, poll_and_turn_on)
+        let ip = target.borrow_mut().next(|| tv.find())?;
+        tv.call(ip, poll_and_turn_on)
     };
     let woke = wake_until_on(deadline, Instant::now, std::thread::sleep, wake, poll)?;
-    if let Some(target) = ip.get() {
-        tv.remember(target);
+    if let Some(ip) = target.into_inner().ip {
+        tv.remember(ip);
     }
     Ok(format!(
         "TV on (was {}, attempt {}/{WAKE_ATTEMPTS})",
         woke.state, woke.attempt
     ))
+}
+
+/// Where `on` polls. The lookup waits until the first packet is out. While only the remembered
+/// address is known, which may be stale (the TV got a new DHCP lease while asleep), the lookup is
+/// tried again every few polls: a TV that was not answering mDNS may once it is up.
+struct Target {
+    ip: Option<IpAddr>,
+    looked_up: bool,
+    polls: u32,
+}
+
+/// How often `on` retries a failed lookup, in polls. A failing lookup can cost seconds.
+const RELOOKUP_EVERY: u32 = 3;
+
+impl Target {
+    fn new(cached: Option<IpAddr>) -> Self {
+        Target {
+            ip: cached,
+            looked_up: false,
+            polls: 0,
+        }
+    }
+
+    /// The address for this poll; `find` is [`Tv::find`].
+    fn next(
+        &mut self,
+        find: impl FnOnce() -> Result<(IpAddr, Source), TvError>,
+    ) -> Result<IpAddr, TvError> {
+        // With no address at all there is nothing else to try, so every poll looks up.
+        let lookup_due =
+            !self.looked_up && (self.ip.is_none() || self.polls.is_multiple_of(RELOOKUP_EVERY));
+        self.polls += 1;
+        if lookup_due {
+            match find() {
+                Ok((ip, source)) => {
+                    self.ip = Some(ip);
+                    self.looked_up = source != Source::Remembered;
+                }
+                Err(err) if self.ip.is_none() => return Err(err),
+                Err(_) => {}
+            }
+        }
+        self.ip
+            .ok_or_else(|| TvError::Unreachable("no address for the TV yet".into()))
+    }
 }
 
 /// Puts the TV into standby. A TV that already is, or is on its way there, counts as success and
@@ -164,10 +201,8 @@ fn command(
             tv.remember(ip);
             Ok(done)
         }
-        Err(TvError::Asleep) => {
-            tv.remember(ip);
-            Ok(ALREADY_STANDBY.into())
-        }
+        // Not remembered, as in `status`.
+        Err(TvError::Asleep) => Ok(ALREADY_STANDBY.into()),
         Err(err) => Err(err.into()),
     }
 }
@@ -376,6 +411,10 @@ impl<'a> Tv<'a> {
 
     /// The TV's address: looked up (if allowed, within the time left), else the last that answered.
     fn ip(&self) -> Result<IpAddr, TvError> {
+        self.find().map(|(ip, _)| ip)
+    }
+
+    fn find(&self) -> Result<(IpAddr, Source), TvError> {
         let wait = lookup_wait(self.deadline);
         addr::find(&self.config.host, self.state.last_ip, self.lookup, wait)
     }
@@ -389,6 +428,7 @@ impl<'a> Tv<'a> {
             Duration::ZERO,
         )
         .ok()
+        .map(|(ip, _)| ip)
     }
 
     /// One connection: open with the pinned certificate, register without a prompt, run `f`.
@@ -486,6 +526,62 @@ mod tests {
             assert_eq!(check(json!({"state": state})).as_deref(), Some(state));
         }
         assert!(check(json!({})).is_some());
+    }
+
+    #[test]
+    fn on_retries_the_lookup_while_on_a_remembered_address() {
+        let stale: IpAddr = "10.0.0.1".parse().unwrap();
+        let fresh: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut target = Target::new(Some(stale));
+        let lookups = Cell::new(0);
+        let mut poll = |answer: Result<(IpAddr, Source), TvError>| {
+            target.next(|| {
+                lookups.set(lookups.get() + 1);
+                answer
+            })
+        };
+        // Poll 1 looks up and only gets the remembered address back; polls 2 and 3 do not look up.
+        assert_eq!(poll(Ok((stale, Source::Remembered))).unwrap(), stale);
+        assert_eq!(poll(Ok((fresh, Source::LookedUp))).unwrap(), stale);
+        assert_eq!(poll(Ok((fresh, Source::LookedUp))).unwrap(), stale);
+        assert_eq!(lookups.get(), 1);
+        // Poll 4 looks up again and gets the new lease; after that, no more lookups.
+        assert_eq!(poll(Ok((fresh, Source::LookedUp))).unwrap(), fresh);
+        for _ in 0..5 {
+            assert_eq!(poll(Err(TvError::TimedOut)).unwrap(), fresh);
+        }
+        assert_eq!(lookups.get(), 2);
+
+        // Without any address, a failed lookup is the poll's error, and the next poll retries.
+        let mut target = Target::new(None);
+        assert!(target.next(|| Err(TvError::TimedOut)).is_err());
+        assert_eq!(
+            target.next(|| Ok((fresh, Source::LookedUp))).unwrap(),
+            fresh
+        );
+    }
+
+    #[test]
+    fn cached_only_never_resolves_a_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StateDir::new(tmp.path());
+        let remembered: IpAddr = "10.0.0.1".parse().unwrap();
+        let state = State {
+            client_key: Some("key".into()),
+            tv_cert_sha256: Some(CertPin([1; 32])),
+            last_ip: Some(remembered),
+        };
+        state
+            .save(&dir, &state::lock(&dir, Duration::ZERO).unwrap())
+            .unwrap();
+        // `localhost` would resolve to 127.0.0.1, so getting the remembered address proves no
+        // lookup happened.
+        let config = Config::parse("host = \"localhost\"\nmac = \"30:34:db:c5:b1:ce\"\n").unwrap();
+        let tv = Tv::open(&dir, &config, later(), Lookup::CachedOnly).unwrap();
+        assert_eq!(tv.ip().unwrap(), remembered);
+        drop(tv);
+        let tv = Tv::open(&dir, &config, later(), Lookup::Resolve).unwrap();
+        assert_eq!(tv.ip().unwrap(), "127.0.0.1".parse::<IpAddr>().unwrap());
     }
 
     #[test]
