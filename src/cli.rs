@@ -3,8 +3,7 @@
 // (https://github.com/bassidus/lgpowercontrol).
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Command-line interface. Every command validates the configuration first; the TV logic arrives
-//! in later pieces.
+//! Command-line interface. Every command loads and validates the configuration first.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,7 +12,9 @@ use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::exit::Exit;
+use crate::ops;
 use crate::paths::{self, StateDir};
+use crate::tv::TvError;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,11 +33,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Pair with the TV: accept the prompt that appears on its screen.
-    Pair {
-        /// Keep the existing pairing and only re-pin the TV's public key (after a firmware update).
-        #[arg(long)]
-        repin: bool,
-    },
+    Pair,
     /// Print the TV's power state.
     Status,
     /// Wake the TV and turn its screen on.
@@ -79,16 +76,30 @@ pub fn run() -> ExitCode {
 }
 
 fn execute(cli: &Cli) -> Exit {
-    let config = match Config::load(&StateDir::new(&cli.dir)) {
-        Ok(config) => config,
+    let dir = StateDir::new(&cli.dir);
+    let result = Config::load(&dir).and_then(|config| run_command(&cli.command, &dir, &config));
+    match result {
+        Ok(()) => Exit::Ok,
         Err(err) => {
             eprintln!("wl-lgtv: {err:#}");
-            return failure_exit(&cli.command);
+            failure_exit(&cli.command, &err)
         }
-    };
+    }
+}
 
-    let name = match &cli.command {
-        Command::Pair { .. } => "pair",
+fn run_command(command: &Command, dir: &StateDir, config: &Config) -> anyhow::Result<()> {
+    let output = match command {
+        Command::Pair => ops::pair(dir, config)?,
+        Command::Status => ops::status(dir, config)?,
+        other => anyhow::bail!("`{}` is not implemented yet", name(other)),
+    };
+    println!("{output}");
+    Ok(())
+}
+
+fn name(command: &Command) -> &'static str {
+    match command {
+        Command::Pair => "pair",
         Command::Status => "status",
         Command::On => "on",
         Command::Off => "off",
@@ -100,26 +111,28 @@ fn execute(cli: &Cli) -> Exit {
         Command::Power {
             action: PowerAction::Stop,
         } => "power stop",
-    };
-    eprintln!(
-        "wl-lgtv: `{name}` is not implemented yet (TV {}, MAC {})",
-        config.host, config.mac
-    );
-    failure_exit(&cli.command)
+    }
 }
 
-/// The exit code for a failed command. `power start` must never fail: systemd skips `ExecStop`
-/// for a unit whose start failed, which would leave the TV on after power-off (DESIGN.md §3).
-fn failure_exit(command: &Command) -> Exit {
+/// The exit code for a failed command: 2 unreachable, 3 not paired, 1 anything else, as upstream.
+/// `power start` must never fail: systemd skips `ExecStop` for a unit whose start failed, which
+/// would leave the TV on after power-off (DESIGN.md §3).
+fn failure_exit(command: &Command, err: &anyhow::Error) -> Exit {
     if matches!(
         command,
         Command::Power {
             action: PowerAction::Start
         }
     ) {
-        Exit::Ok
-    } else {
-        Exit::Error
+        return Exit::Ok;
+    }
+    match err.downcast_ref::<TvError>() {
+        // Worth retrying later: the network, or a TV that is asleep or still starting up.
+        Some(
+            TvError::Unreachable(_) | TvError::TimedOut | TvError::Asleep | TvError::NotReady(_),
+        ) => Exit::Unreachable,
+        Some(TvError::NotPaired) => Exit::NotPaired,
+        _ => Exit::Error,
     }
 }
 
@@ -145,7 +158,7 @@ mod tests {
     fn power_start_never_fails_other_commands_do() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(execute(&cli(dir.path(), &["power", "start"])), Exit::Ok);
-        for args in [&["status"][..], &["power", "stop"], &["pair", "--repin"]] {
+        for args in [&["status"][..], &["power", "stop"], &["pair"]] {
             assert_eq!(execute(&cli(dir.path(), args)), Exit::Error, "{args:?}");
         }
     }
@@ -160,6 +173,34 @@ mod tests {
         assert_eq!(
             Cli::parse_from(["wl-lgtv", "--dir", "/x", "status"]).dir,
             PathBuf::from("/x")
+        );
+    }
+
+    #[test]
+    fn tv_errors_map_to_upstreams_exit_codes() {
+        let status = Command::Status;
+        let exit = |err: TvError| failure_exit(&status, &anyhow::Error::new(err).context("status"));
+        assert_eq!(exit(TvError::Unreachable("x".into())), Exit::Unreachable);
+        assert_eq!(exit(TvError::TimedOut), Exit::Unreachable);
+        assert_eq!(exit(TvError::Asleep), Exit::Unreachable);
+        assert_eq!(exit(TvError::NotReady("x".into())), Exit::Unreachable);
+        assert_eq!(exit(TvError::NotPaired), Exit::NotPaired);
+        assert_eq!(exit(TvError::PromptUnanswered), Exit::Error);
+        assert_eq!(exit(TvError::Tls("bad signature".into())), Exit::Error);
+        let pin = crate::tv::CertPin([0; 32]);
+        assert_eq!(
+            exit(TvError::KeyChanged {
+                pinned: pin,
+                seen: pin
+            }),
+            Exit::Error
+        );
+        let power_start = Command::Power {
+            action: PowerAction::Start,
+        };
+        assert_eq!(
+            failure_exit(&power_start, &TvError::TimedOut.into()),
+            Exit::Ok
         );
     }
 }

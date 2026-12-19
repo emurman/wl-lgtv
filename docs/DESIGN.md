@@ -97,11 +97,11 @@ mounted until after every unit has stopped, so the shutdown path never depends o
 
 - `config.toml`: TV host (name or IP), MAC, standby delay (default 600 s, `0` = never). Written by
   the user, read-only to the program.
-- `state.toml`: client key, last good IP, pinned TV public key. Mode 0600 in a 0700 directory.
+- `state.toml`: client key, last good IP, pinned TV certificate (SHA-256). Mode 0600 in a 0700 directory.
 - `lock`: `flock`ed around every TV operation and every state read-modify-write, so the two
   processes neither talk to the TV at once nor lose each other's state updates.
 
-The CLI subcommands (`pair`, `pair --repin`, `status`, `on`, `off`, `screen-off`) use the same code.
+The CLI subcommands (`pair`, `status`, `on`, `off`, `screen-off`) use the same code.
 
 ### Synchronous by design
 
@@ -144,11 +144,20 @@ logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ 
 - The first `Mode` event arrives when the listener binds (with the screen on: `On`). It sets the
   desired state like any other event; with the confirmed state unknown, the policy acts on it. A
   redundant TV-on costs one request (`-102` from an already-on screen is success).
-- The TV's certificate is pinned by its **public key** (SHA-256 of the SPKI), recorded at `pair`.
-  The custom rustls verifier compares the key **and** still verifies the handshake signature with
-  the provider's `verify_tls12_signature` / `verify_tls13_signature`, so a copied certificate is
-  useless. A mismatch is a loud `KeyChanged` error; `pair --repin` re-pins without a new pairing
-  prompt. Wake-on-LAN needs no TLS, so the TV still wakes even with a stale pin.
+- The TV's certificate is pinned: `pair` records its SHA-256, and every later connection must
+  present the same certificate. The custom rustls verifier still verifies the handshake signature
+  against it (`verify_tls12_signature` / `verify_tls13_signature`), so a copied certificate without
+  its private key is useless. A mismatch is a loud `KeyChanged` error, never retried, and the
+  client key is not sent. The fix is a fresh `pair`, which needs the prompt on the TV's screen;
+  there is deliberately no "re-pin with the old key", since that would hand the key to whatever
+  answered. Wake-on-LAN needs no TLS, so the TV still wakes even with a stale pin.
+- Every step has a deadline that unrelated traffic cannot extend (10 s per registration or request,
+  130 s for the pairing prompt), and the state lock is taken with a bounded wait.
+- **What the pin does not do:** the C5's certificate (CN "LGE TV SSG", issued by "LGE SSG
+  Intermediate CA", valid 2018–2034) is very likely the same on many LG TVs. The pin stops an
+  arbitrary device on the network from posing as the TV; it cannot stop someone who extracted
+  LG's key from firmware. For the same reason the whole certificate is pinned rather than only its
+  public key: key pinning would need an X.509 parser for no practical gain.
 - Suspend: the standby deadline is measured with a clock that keeps counting during suspend
   (`CLOCK_BOOTTIME`), and `Resumed` re-asserts the desired state.
 
