@@ -11,7 +11,8 @@
 //!
 //! The session loop calls [`Policy::decide`], runs the action it returns (one at a time), reports
 //! the result with [`Policy::handle`], and otherwise sleeps until the returned wake time or the
-//! next event.
+//! next event. **Every action returned must be answered by exactly one `Done` or `Failed`**:
+//! until then no other action is returned.
 
 use std::ops::Add;
 use std::time::Duration;
@@ -116,7 +117,9 @@ pub enum Event {
     Failed(Failure),
 }
 
-/// What to do now, and when to call [`Policy::decide`] again if no event comes first.
+/// What to do now, and when to call [`Policy::decide`] again if no event comes first. A wake time
+/// is always later than the `now` it was decided at.
+#[must_use = "an action must be run and answered with Done or Failed"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
     pub action: Option<Action>,
@@ -137,15 +140,17 @@ pub struct Policy {
     standby_delay: Option<Duration>,
     /// The last screen state reported, and since when.
     screen: Option<(Screen, Time)>,
-    /// `None` until an action confirms a state, and again after a resume.
+    /// `None` until an action confirms a state, and again after a resume or a failed action (a
+    /// failed `on` may still have woken the TV).
     confirmed: Option<TvState>,
-    /// An action was handed out and its result has not been reported yet.
-    running: bool,
+    /// The state the action handed out and not yet answered was meant to reach.
+    running: Option<TvState>,
     /// Failures in a row while trying to reach `failing_for`.
     failures: u32,
     failing_for: Option<TvState>,
     retry_at: Option<Time>,
-    /// Set by a fatal failure: no more attempts while the desired state stays this one.
+    /// Set by a fatal failure: no more attempts at this state until the screen changes, an
+    /// action succeeds, or the computer resumes.
     given_up_on: Option<TvState>,
 }
 
@@ -155,7 +160,7 @@ impl Policy {
             standby_delay,
             screen: None,
             confirmed: None,
-            running: false,
+            running: None,
             failures: 0,
             failing_for: None,
             retry_at: None,
@@ -168,6 +173,8 @@ impl Policy {
             Event::Screen(screen) => {
                 if self.screen.map(|(old, _)| old) != Some(screen) {
                     self.screen = Some((screen, now));
+                    // A `pair` may have happened meanwhile.
+                    self.given_up_on = None;
                 }
             }
             Event::Resumed => {
@@ -176,22 +183,27 @@ impl Policy {
                 self.given_up_on = None;
             }
             Event::Done(state) => {
-                self.running = false;
+                debug_assert!(self.running.is_some(), "Done without an action");
+                self.running = None;
                 self.confirmed = Some(state);
                 self.forget_failures();
+                self.given_up_on = None;
             }
             Event::Failed(failure) => {
-                self.running = false;
-                let wanted = self.desired(now);
+                debug_assert!(self.running.is_some(), "Failed without an action");
+                // Blame the state the action was for, not what is wanted now: the screen may have
+                // changed while it ran.
+                let target = self.running.take();
+                self.confirmed = None;
                 match failure {
                     Failure::Fatal => {
                         self.forget_failures();
-                        self.given_up_on = wanted;
+                        self.given_up_on = target;
                     }
                     Failure::Retry => {
-                        if self.failing_for != wanted {
+                        if self.failing_for != target {
                             self.forget_failures();
-                            self.failing_for = wanted;
+                            self.failing_for = target;
                         }
                         let delay = BACKOFF[(self.failures as usize).min(BACKOFF.len() - 1)];
                         self.failures += 1;
@@ -205,10 +217,8 @@ impl Policy {
     /// The action to run now, if any. Once one is returned, no other is until its result arrives.
     pub fn decide(&mut self, now: Time) -> Decision {
         let wanted = self.desired(now);
-        let wake_at = [self.standby_at(now), self.pending_retry(wanted)]
-            .into_iter()
-            .flatten()
-            .min();
+        let retry_at = self.pending_retry(wanted).filter(|&at| at > now);
+        let wake_at = [self.standby_at(now), retry_at].into_iter().flatten().min();
         let idle = Decision {
             action: None,
             wake_at,
@@ -216,14 +226,14 @@ impl Policy {
         let Some(wanted) = wanted else {
             return idle;
         };
-        if self.running
+        if self.running.is_some()
             || self.confirmed.is_some_and(|state| state.satisfies(wanted))
             || self.given_up_on == Some(wanted)
-            || self.pending_retry(Some(wanted)).is_some_and(|at| now < at)
+            || retry_at.is_some()
         {
             return idle;
         }
-        self.running = true;
+        self.running = Some(wanted);
         Decision {
             action: Some(wanted.action()),
             wake_at,
@@ -271,6 +281,10 @@ mod tests {
         Time(Duration::from_secs(secs))
     }
 
+    fn at_secs(secs: u64) -> Time {
+        at(secs)
+    }
+
     /// A policy driven by a script; `act` asserts the decision at a given time.
     struct Run {
         policy: Policy,
@@ -305,6 +319,12 @@ mod tests {
         fn idle(&mut self, secs: u64) -> Option<Time> {
             let decision = self.decide(secs);
             assert_eq!(decision.action, None, "at {secs} s");
+            // Otherwise the session loop would spin.
+            assert!(
+                decision.wake_at.is_none_or(|at| at > at_secs(secs)),
+                "wake time {:?} not after {secs} s",
+                decision.wake_at
+            );
             decision.wake_at
         }
     }
@@ -443,6 +463,51 @@ mod tests {
         // The user pairs again; the next change works.
         run.screen(2_000, Screen::Off)
             .runs(2_000, Action::ScreenOff, TvState::ScreenOff);
+    }
+
+    #[test]
+    fn a_fatal_failure_does_not_outlive_a_screen_change() {
+        // The session started before `pair`; the user pairs, and every later change works.
+        let mut run = Run::new(Some(DELAY));
+        run.screen(0, Screen::On);
+        assert_eq!(run.decide(0).action, Some(Action::TurnOn));
+        run.event(0, Event::Failed(Failure::Fatal))
+            .screen(2_000, Screen::Off)
+            .runs(2_000, Action::ScreenOff, TvState::ScreenOff)
+            .screen(2_100, Screen::On)
+            .runs(2_100, Action::TurnOn, TvState::On);
+    }
+
+    #[test]
+    fn a_failed_wake_during_a_blank_does_not_leave_the_tv_on() {
+        // In standby; a nudge wakes the screen, the packet wakes the TV, `on` then fails, and the
+        // screen blanks again before the result arrives.
+        let mut run = Run::new(Some(DELAY));
+        run.screen(0, Screen::Off)
+            .runs(0, Action::ScreenOff, TvState::Standby)
+            .screen(1_000, Screen::On);
+        assert_eq!(run.decide(1_000).action, Some(Action::TurnOn));
+        run.screen(1_020, Screen::Off)
+            .event(1_040, Event::Failed(Failure::Retry));
+        // The TV may be on now: blank it at once, not after a backoff meant for `on`.
+        assert_eq!(run.decide(1_040).action, Some(Action::ScreenOff));
+    }
+
+    #[test]
+    fn a_past_retry_time_is_never_a_wake_time() {
+        let mut run = Run::new(Some(DELAY));
+        run.screen(0, Screen::Off)
+            .runs(0, Action::ScreenOff, TvState::ScreenOff)
+            .screen(100, Screen::On);
+        assert_eq!(run.decide(100).action, Some(Action::TurnOn));
+        run.screen(120, Screen::Off)
+            .event(130, Event::Failed(Failure::Retry));
+        assert_eq!(run.decide(130).action, Some(Action::ScreenOff));
+        run.event(131, Event::Done(TvState::ScreenOff));
+        // `idle` checks that every wake time lies ahead: only the standby, 10 min after 120 s.
+        for now in [131, 136, 200, 719] {
+            assert_eq!(run.idle(now), Some(at(720)));
+        }
     }
 
     #[test]

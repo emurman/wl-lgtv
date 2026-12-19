@@ -109,7 +109,7 @@ Everything happens one step at a time, so there is no async runtime: plain threa
 and `std::sync::mpsc`. The session's main loop waits on its channel with `recv_timeout(next
 deadline)`, executes TV operations itself (blocking, up to ~20 s for a wake), and afterwards drains
 the channel keeping only the latest screen state, so on/off flapping during a wake does not queue
-up stale work.
+up stale work. A queued `Resumed` is kept and applied after the action's result.
 
 ### Modules
 
@@ -135,8 +135,8 @@ Dependencies: `tungstenite` + `rustls` (blocking TLS websocket), `wayland-client
 ```
 KWin ──dpms──▶ dpms thread ──┐
 logind ─wake─▶ sleep thread ─┼─channel─▶ session loop ──▶ policy ──action──▶ ops (lock) ──▶ TV
-                  deadline ──┘                 ▲                                  │
-                                               └──────── ActionDone / Failed ─────┘
+           wake_at timeout ──┘                 ▲                                  │
+                                               └──────────── Done / Failed ───────┘
 ```
 
 ### Startup and edge cases
