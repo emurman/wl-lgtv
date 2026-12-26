@@ -61,7 +61,11 @@ reverse start order, so this one stops **before** NetworkManager and avahi go do
   from the wake packet when `power stop` asks it. It then answers "Try Again Later", which counts
   as already in standby, and it finishes waking after the PC is off. This needs a screen wake and
   a power-off within about five seconds of each other.
-- A failed shutdown OFF logs "TV left on, nothing will retry", because nothing will.
+- **A refused off is tried twice more, a second apart.** The TV's control service can be down while
+  the TV is on; the TV then refuses the connection at once (seen on the C5, 2026-12-26). The
+  retries add about 2 s, 4 s at most: someone is waiting to see whether the TV goes off. A try
+  that times out is not repeated.
+- When that fails too, it logs "TV left on, nothing will retry", because nothing will.
 
 **Why:** upstream's shutdown oneshot is ordered only against `network.target`, and in testing it
 started while NetworkManager was already quitting. It worked with a plain IP, but as a race,
